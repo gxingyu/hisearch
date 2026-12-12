@@ -49,7 +49,8 @@ def check_prompts(tokenizer, system_prompt: str, data_files: list[str], max_leng
 
 def main():
     root = Path(__file__).resolve().parents[2]
-    parser = argparse.ArgumentParser(description="Verify hybrid retrieval before starting GSPO")
+    parser = argparse.ArgumentParser(description="Verify retrieval before starting GSPO")
+    parser.add_argument("--retrieval-mode", choices=("hybrid", "dense"), default="hybrid")
     parser.add_argument("--url", default=os.environ.get("GREPSEEK_DENSE_URL", "http://127.0.0.1:8000/retrieve"))
     parser.add_argument(
         "--corpus-root", default=os.environ.get("GREPSEEK_CORPUS_ROOT", str(root / "data/wiki_18_corpus"))
@@ -72,7 +73,7 @@ def main():
     store = CorpusStore(Path(args.corpus_root) / "wiki_corpus.jsonl", args.data_root)
     report = {"corpus_version": store.version, "dense_topk": 3}
     if not args.service_only:
-        from grepseek.trainer.verl_integration.hybrid_dataset import build_hybrid_system_prompt
+        from grepseek.trainer.verl_integration.hybrid_dataset import build_dense_system_prompt, build_hybrid_system_prompt
         from transformers import AutoTokenizer
 
         from verl.tools.utils.tool_registry import initialize_tools_from_config
@@ -83,13 +84,14 @@ def main():
             raise ValueError("Both training and validation QA files are required")
         store.verify_snapshot()
         config = {
-            "system_prompt_path": root / "rl/prompts/system_prompt_hybrid.txt",
+            "system_prompt_path": root / f"rl/prompts/system_prompt_{args.retrieval_mode}.txt",
             "retrieval_instruction_path": root / "rl/prompts/output_format_instruction.txt",
             "tool_spec_template_path": root / "rl/prompts/tool_spec_template_hybrid.txt",
         }
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=True)
+        build_prompt = build_dense_system_prompt if args.retrieval_mode == "dense" else build_hybrid_system_prompt
         report["max_prompt_tokens"] = check_prompts(
-            tokenizer, build_hybrid_system_prompt(config), [args.train, args.val], args.max_prompt_length
+            tokenizer, build_prompt(config), list(dict.fromkeys([args.train, args.val])), args.max_prompt_length
         )
         os.environ["GREPSEEK_ROOT"] = str(root)
         os.environ["VERL_TOOL_CORPUS_ROOT"] = str(Path(args.corpus_root).resolve())
@@ -97,24 +99,28 @@ def main():
         previous_engine = os.environ.get("GREPSEEK_SEARCH_ENGINE")
         os.environ["GREPSEEK_SEARCH_ENGINE"] = "none"
         try:
-            tools = initialize_tools_from_config(root / "rl/grepseek/trainer/config/tools/search_tools_hybrid.yaml")
+            tools = initialize_tools_from_config(
+                root / f"rl/grepseek/trainer/config/tools/search_tools_{args.retrieval_mode}.yaml"
+            )
         finally:
             if previous_engine is None:
                 os.environ.pop("GREPSEEK_SEARCH_ENGINE", None)
             else:
                 os.environ["GREPSEEK_SEARCH_ENGINE"] = previous_engine
         report["tools"] = [tool.name for tool in tools]
+        if args.retrieval_mode == "dense" and report["tools"] != ["dense_search"]:
+            raise ValueError("Dense-only preflight requires exactly one registered tool: dense_search")
     if not args.local_only:
         health = client.health()
         if health["corpus_sha256"] != store.manifest["sha256"] or health.get("rows") != store.manifest["count"]:
-            raise ValueError("Dense service and shell corpus snapshots differ")
+            raise ValueError("Dense service and local corpus snapshots differ")
         results = client.retrieve("Who is Marie Curie's spouse?")
         if len(results) != 3:
             raise ValueError("Dense service smoke test did not return exactly 3 passages")
         for result in results:
             _, original = store.read(result["document"]["id"])
             if original.get("contents") != result["document"]["contents"]:
-                raise ValueError("Dense response differs from the original shell corpus")
+                raise ValueError("Dense response differs from the local corpus")
         report["health"] = health
         report["retrieved_passage_ids"] = [str(result["document"]["id"]) for result in results]
     print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)

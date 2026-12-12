@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import os
 import socket
+import threading
 import time
 from errno import EAGAIN, ECONNREFUSED, ENOENT
 from typing import Optional
 
-from .daemon import recv_msg, send_msg
 from .engine import EngineStats
 
 
@@ -38,10 +38,18 @@ class DaemonClient:
             )
         self._socket_path = socket_path
         self._timeout = timeout
-        self.last_stats = EngineStats()
+        self._stats = threading.local()
         # Fail-fast while tolerating a briefly saturated Unix-socket backlog.
         probe = self._connect(timeout=2.0)
         probe.close()
+
+    @property
+    def last_stats(self) -> EngineStats:
+        return getattr(self._stats, "last", EngineStats())
+
+    @last_stats.setter
+    def last_stats(self, stats: EngineStats) -> None:
+        self._stats.last = stats
 
     @property
     def n_shards(self) -> int:
@@ -77,6 +85,8 @@ class DaemonClient:
 
     def execute(self, command: str, env: Optional[dict] = None
                 ) -> tuple[str, int]:
+        from .daemon import recv_msg, send_msg
+
         sock = self._connect()
         sock.settimeout(self._timeout)
         try:
@@ -91,7 +101,10 @@ class DaemonClient:
                 }
                 if not env_overrides:
                     env_overrides = None
-            send_msg(sock, {"command": command, "env_overrides": env_overrides})
+            # Unix-domain peers share the host monotonic clock. Expired
+            # backlog requests must not start new scans after the client left.
+            send_msg(sock, {"command": command, "env_overrides": env_overrides,
+                            "deadline": time.monotonic() + self._timeout})
             resp = recv_msg(sock)
             if resp is None:
                 # Daemon closed without sending a reply.
@@ -104,6 +117,8 @@ class DaemonClient:
                 n_shards_used=0,  # daemon-side info; not surfaced over the wire
                 fallback_reason=resp.get("fallback_reason", ""),
                 duration_s=float(resp.get("duration_s", 0.0)),
+                queue_s=float(resp.get("queue_s", 0.0)),
+                literal_index=bool(resp.get("literal_index", False)),
                 cache_status=resp.get("cache_status", "disabled"),
                 first_stage_cache_status=resp.get("first_stage_cache_status", "disabled"),
             )

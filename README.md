@@ -2,12 +2,17 @@
 
 **Hybrid retrieval agents with multi-trajectory SFT and rubric-based reinforcement learning.**
 
-[中文说明](README.zh-CN.md) · [Retrieval setup](retrieval/README.md) · [SFT](sft/README.md) · [Rubric RL](docs/rubric_rl.md) · [Release status](docs/release_status.md)
+[中文说明](README.zh-CN.md) · [Retrieval setup](retrieval/README.md) · [SFT](sft/README.md) · [GRPO and GSPO](rl/README.md) · [Rubric RL](docs/rubric_rl.md) · [Release status](docs/release_status.md)
 
 HiSearch trains one policy to choose retrieval tools, queries, search scopes,
 tool order, and when to answer. It combines dense semantic retrieval with direct
 shell search over the same Wikipedia snapshot, then trains the policy using
-supervised trajectories and GSPO with optional maintained process rubrics.
+supervised trajectories, outcome-based GRPO, or GSPO with optional process rubrics.
+
+The [Qwen3.5-4B guide](rl/README.md#native-qwen35-4b-tools) covers native
+XML tool calls, validation, and a 120-step GRPO run from the original weights.
+The [dense-only recipe](docs/rubric_rl.md#dense-only-gspo) restricts the
+policy to one retrieval tool for rubric training.
 
 This is a source release built on [GrepSeek](https://github.com/alirezasalemi7/grepseek)
 and a locally modified, vendored [verl](https://github.com/volcengine/verl).
@@ -81,11 +86,10 @@ version or publish at most one checked revision for the next step. See
 [the rubric protocol](docs/rubric_rl.md) for calibration, evidence, and resume
 requirements.
 
-**Implementation status:** hybrid SFT and outcome-only RL have historical runs.
-The dynamic-rubric path has CPU/mock integration tests; real judge calibration,
-rubric RL training gains, and matched ablations remain unverified. The bundled
-initial criteria are explicitly human-authored bootstrap templates. This source
-release does not claim new benchmark scores or a released checkpoint.
+Hybrid SFT, outcome-only RL and dense-only rubric training have historical
+research runs. The bundled initial criteria are human-authored templates.
+See [release status](docs/release_status.md) for the scope of the offline
+checks and the limits of the available training evidence.
 
 ## Quick start: offline rubric checks
 

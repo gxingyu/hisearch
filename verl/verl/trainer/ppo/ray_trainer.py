@@ -637,6 +637,10 @@ class RayPPOTrainer:
     def _validate(self, merged: bool = False):
         data_source_lst = []
         reward_extra_infos_dict: dict[str, list] = defaultdict(list)
+        export_rubric_reference = self.config.trainer.get("export_rubric_reference", False)
+        if export_rubric_reference and not self.config.trainer.get("val_only", False):
+            raise ValueError("Rubric reference export requires a rollout-only calibration run")
+        reference_export: dict[str, list] = defaultdict(list)
 
         # Lists to collect samples for the table
         sample_inputs = []
@@ -720,6 +724,9 @@ class RayPPOTrainer:
 
             reward_extra_infos_dict["reward"].extend(scores)
             extend_tool_usage(reward_extra_infos_dict, tool_usage_columns(test_batch.non_tensor_batch))
+            if export_rubric_reference:
+                for key in ("rubric_events", "retrieval_request_id"):
+                    reference_export[key].extend(test_batch.non_tensor_batch[key].tolist())
             for key, values in reward_extra_info.items():
                 if key not in reward_extra_infos_dict:
                     reward_extra_infos_dict[key] = []
@@ -749,7 +756,7 @@ class RayPPOTrainer:
                 outputs=sample_outputs,
                 gts=sample_gts,
                 scores=sample_scores,
-                reward_extra_infos_dict=reward_extra_infos_dict,
+                reward_extra_infos_dict={**reward_extra_infos_dict, **reference_export},
                 dump_path=val_data_dir,
             )
 

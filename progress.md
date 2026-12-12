@@ -1,6 +1,18 @@
 # HiSearch release progress
 
-## Current state — 2026-11-09, Asia/Shanghai (UTC+8)
+## Current state — 2026-12-12, Asia/Shanghai (UTC+8)
+
+This update includes the literal search index, query and shard limits,
+native Qwen3.5-4B tool calls, a supervised 120-step GRPO launcher, and
+dense-only GSPO with span-based rubric evidence and token budgeting.
+
+The release checkout passed 230 RL, 51 search and 91 SFT tests. The four
+new evaluation, reference and training profiles passed configuration checks
+with mocked services. The offline rubric check loaded the bootstrap template
+without a calibration panel. No policy training was run for publication.
+See [release status](docs/release_status.md) for evidence and limitations.
+
+## Initial release — 2026-11-09, Asia/Shanghai (UTC+8)
 
 Source-only publication of the current hybrid retrieval + multi-trajectory SFT
 + five-rubric GSPO implementation. The full research diary and large experiment

@@ -20,11 +20,13 @@ class _Flight(Generic[T]):
 class SingleFlightLRU(Generic[T]):
     """Bounded LRU cache that computes each missing key only once concurrently."""
 
-    def __init__(self, max_weight: int, weight_fn: Callable[[T], int]) -> None:
+    def __init__(self, max_weight: int, weight_fn: Callable[[T], int], *,
+                 key_weight_fn: Callable[[Hashable], int] | None = None) -> None:
         if max_weight < 0:
             raise ValueError("max_weight must be >= 0")
         self._max_weight = max_weight
         self._weight_fn = weight_fn
+        self._key_weight_fn = key_weight_fn
         self._entries: OrderedDict[Hashable, tuple[T, int]] = OrderedDict()
         self._inflight: dict[Hashable, _Flight[T]] = {}
         self._weight = 0
@@ -86,6 +88,8 @@ class SingleFlightLRU(Generic[T]):
 
     def _admit(self, key: Hashable, value: T) -> None:
         weight = max(0, self._weight_fn(value))
+        if self._key_weight_fn:
+            weight += self._key_weight_fn(key)
         if self._max_weight == 0 or weight > self._max_weight:
             return
         old = self._entries.pop(key, None)

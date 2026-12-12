@@ -3,25 +3,50 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 from grepseek.trainer.verl_integration.agent_loop import GrepSeekAgentLoop
+from grepseek.trainer.verl_integration.search_corpus_tool import ToolError, _validate_pipeline
 from grepseek.trainer.verl_integration.invalid_tool_request import (
     InvalidToolRequest,
     classify_invalid_tool_request,
     format_parsed_tool_call,
 )
+from inference.retrieval_env.candidate_executor import candidate_pipeline
 from inference.retrieval_env.schemas import tool_schemas, validate_parameters
-from inference.retrieval_env.sessions import RetrievalSession
+from inference.retrieval_env.sessions import CandidateError, RetrievalSession
 from verl.experimental.agent_loop.agent_loop import register
+from verl.experimental.agent_loop.tool_parser import Qwen3XMLToolParser
+
+
+class _CompleteXMLParser(Qwen3XMLToolParser):
+    """Parse siblings independently so a malformed call cannot hide a valid one."""
+
+    async def extract_tool_calls(self, responses_ids, tools=None):
+        text = await asyncio.to_thread(self.tokenizer.decode, responses_ids)
+        calls = []
+        for block in self.tool_call_complete_regex.findall(text):
+            for raw in re.findall(r"<function=(.*?)</function>", block, re.DOTALL):
+                if raw.count("<parameter=") != raw.count("</parameter>"):
+                    continue
+                try:
+                    calls.append(self._parse_xml_function_call(raw, tools))
+                except (ValueError, TypeError, IndexError):
+                    continue
+        return text.partition("<tool_call>")[0], calls
 
 
 @register("grepseek_hybrid_agent")
 class HybridAgentLoop(GrepSeekAgentLoop):
     def __init__(self, *args, **kwargs):
+        self.first_valid_tool_call = bool(kwargs.pop("first_valid_tool_call", False))
+        self.batch_corpus_search = bool(kwargs.pop("batch_corpus_search", False))
         super().__init__(*args, **kwargs)
+        if self.first_valid_tool_call and isinstance(self.tool_parser, Qwen3XMLToolParser):
+            self.tool_parser = _CompleteXMLParser(self.tokenizer)
         self._session_context = ContextVar("grepseek_retrieval_session", default=None)
         self.record_retrieval_rounds = bool(
             getattr(self, "config", {}).get("algorithm", {}).get("answer_body_gate", {}).get("enabled", False)
@@ -42,6 +67,10 @@ class HybridAgentLoop(GrepSeekAgentLoop):
             agent_data.request_id, dense_tool.store, dense_tool.ttl_seconds, os.environ.get("GREPSEEK_TMP_ROOT")
         )
         agent_data.retrieval_session = session
+        agent_data.batch_corpus_search = getattr(self, "batch_corpus_search", False)
+        if getattr(self, "first_valid_tool_call", False):
+            agent_data.extra_fields["ignored_tool_calls"] = 0
+            agent_data.extra_fields["selected_call_indices"] = []
         self._session_context.set(session)
         agent_data.extra_fields["retrieval_request_id"] = agent_data.request_id
         agent_data.extra_fields["corpus_version"] = dense_tool.store.version
@@ -75,6 +104,30 @@ class HybridAgentLoop(GrepSeekAgentLoop):
             pending["round"] = agent_data.user_turns
             agent_data.extra_fields["retrieval_rounds"].append(pending)
         return state
+
+    def _select_tool_calls(self, agent_data, tool_calls):
+        if not getattr(self, "first_valid_tool_call", False) or len(tool_calls) <= 1:
+            return tool_calls
+        active = getattr(agent_data, "_active_tools", self.tools)
+        for index, call in enumerate(tool_calls):
+            if self._classify_invalid_tool_request("", [call], active) is not None:
+                continue
+            if call.name == "shell":
+                args = json.loads(call.arguments)
+                scope = args.get("scope", {"type": "corpus"})
+                try:
+                    if scope["type"] == "candidates":
+                        subset = agent_data.retrieval_session.resolve(scope["candidate_set_id"], agent_data.request_id)
+                        candidate_pipeline(args["command"], subset.path)
+                    else:
+                        _validate_pipeline(args["command"].strip())
+                except (CandidateError, ToolError):
+                    continue
+            agent_data.extra_fields["ignored_tool_calls"] += len(tool_calls) - 1
+            agent_data.extra_fields["selected_call_indices"].append(index)
+            return [call]
+        # No valid sibling. Keep the existing invalid-request path, without dispatch.
+        return tool_calls
 
     def _classify_invalid_tool_request(self, response_text, tool_calls, active_tools):
         if not tool_calls:
@@ -168,6 +221,10 @@ class HybridAgentLoop(GrepSeekAgentLoop):
                     "forced_final_answer": output.extra_fields.get("forced_final_answer", False),
                     "natural_answer_emitted": output.extra_fields.get("natural_answer_emitted", False),
                     "tool_limit_behavior": output.extra_fields.get("tool_limit_behavior", "force_answer"),
+                    **{key: output.extra_fields[key] for key in (
+                        "turn_generated_tokens", "ignored_tool_calls", "selected_call_indices",
+                        "answer_only_prediction", "final_answer_hit_token_limit", "final_answer_budget_exhausted",
+                    ) if key in output.extra_fields},
                 }
                 await asyncio.get_running_loop().run_in_executor(None, self._write_trace, output_dir, record)
             return output

@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from vllm.sampling_params import StructuredOutputsParams
 
-from verl.experimental.agent_loop.agent_loop import AgentLoopBase, register
+from verl.experimental.agent_loop.agent_loop import register
 from verl.experimental.agent_loop.tool_agent_loop import (
     AgentData,
     AgentLoopOutput,
@@ -48,6 +49,15 @@ _FINAL_ANSWER_INSTRUCTION = (
 _FINAL_ANSWER_REGEX = r"[^<]*</think>[ \t\r\n]*<answer>[ \t\r\n]*[^< \t\r\n][^<]*</answer>"
 _FINAL_ANSWER_PREFIX = "</think>\n<answer>\n"
 _FINAL_ANSWER_CONTENT_REGEX = r"[^< \t\r\n][^<]{0,255}</answer>"
+_SHORT_ANSWER_INSTRUCTION = (
+    "Retrieval budget exhausted. Give your best short answer to the original question now. "
+    "Inside the answer tags put ONLY the exact name, number, date, or short phrase. "
+    "For a yes/no question put only yes or no. Do not write a sentence, repeat the question, "
+    "explain your reasoning, cite sources, or discuss the search results."
+)
+# Bound generated tokens in the sampler. A character limit can silently close
+# the tag halfway through a word even when plenty of tokens remain.
+_SHORT_ANSWER_CONTENT_REGEX = r"[^< \t\r\n][^<\r\n]*[\r\n]*</answer>"
 
 
 def _count_turn_think_tokens(token_ids: list[int], tokenizer: Any) -> int:
@@ -74,16 +84,16 @@ def _count_turn_think_tokens(token_ids: list[int], tokenizer: Any) -> int:
     return max(0, end - start)
 
 
-def _add_final_answer_instruction(response_text: str | None) -> str:
+def _add_final_answer_instruction(response_text: str | None, instruction: str = _FINAL_ANSWER_INSTRUCTION) -> str:
     if not response_text:
-        return _FINAL_ANSWER_INSTRUCTION
+        return instruction
     try:
         payload = json.loads(response_text)
     except (TypeError, json.JSONDecodeError):
-        return f"{response_text}\n{_FINAL_ANSWER_INSTRUCTION}"
+        return f"{response_text}\n{instruction}"
     if not isinstance(payload, dict):
-        return f"{response_text}\n{_FINAL_ANSWER_INSTRUCTION}"
-    payload["final_answer_required"] = _FINAL_ANSWER_INSTRUCTION
+        return f"{response_text}\n{instruction}"
+    payload["final_answer_required"] = instruction
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -98,6 +108,11 @@ class GrepSeekAgentLoop(ToolAgentLoop):
 
     def __init__(self, *args, **kwargs):
         self.native_tool_call_format = bool(kwargs.pop("native_tool_call_format", False))
+        self.max_turn_tokens = int(kwargs.pop("max_turn_tokens", 0))
+        self.answer_only_reward = bool(kwargs.pop("answer_only_reward", False))
+        self.short_final_answer = bool(kwargs.pop("short_final_answer", False))
+        if self.max_turn_tokens < 0:
+            raise ValueError("max_turn_tokens must be nonnegative")
         self.tool_limit_behavior = kwargs.pop("tool_limit_behavior", "force_answer")
         if self.tool_limit_behavior not in ("force_answer", "truncate_invalid"):
             raise ValueError(f"Unknown tool_limit_behavior: {self.tool_limit_behavior!r}")
@@ -171,6 +186,8 @@ class GrepSeekAgentLoop(ToolAgentLoop):
         params["stop"] = stops
         params["include_stop_str_in_output"] = True
         regex = _FINAL_ANSWER_CONTENT_REGEX if prefix_ids else _FINAL_ANSWER_REGEX
+        if prefix_ids and getattr(self, "short_final_answer", False):
+            regex = _SHORT_ANSWER_CONTENT_REGEX
         params["structured_outputs"] = StructuredOutputsParams(regex=regex)
 
         agent_data.prompt_ids += prefix_ids
@@ -197,8 +214,19 @@ class GrepSeekAgentLoop(ToolAgentLoop):
             if sampling_params is None:
                 return AgentState.TERMINATED
 
+        elif getattr(self, "max_turn_tokens", 0):
+            # Sampling parameters are shared by all trajectories in a batch.
+            sampling_params = dict(sampling_params)
+            requested = sampling_params.pop("max_new_tokens", sampling_params.get("max_tokens", self.max_turn_tokens))
+            budget = self.response_length - len(agent_data.response_mask)
+            if budget <= 0:
+                return AgentState.TERMINATED
+            sampling_params["max_tokens"] = min(requested, self.max_turn_tokens, budget)
+
         response_budget = self.response_length - len(agent_data.response_mask)
         state = await super()._handle_generating_state(agent_data, sampling_params, ignore_termination)
+        if getattr(self, "max_turn_tokens", 0):
+            agent_data.extra_fields.setdefault("turn_generated_tokens", []).append(len(agent_data.response_ids))
         generated_ids = agent_data.response_ids[:response_budget]
         turn_think_tokens = (
             0
@@ -226,6 +254,9 @@ class GrepSeekAgentLoop(ToolAgentLoop):
             tool_calls or looks_like_attempted_tool_call(response_text)
         ):
             return self._terminate_over_budget_tool_request(agent_data, response_text, tool_calls)
+        if state == AgentState.PROCESSING_TOOLS:
+            tool_calls = self._select_tool_calls(agent_data, tool_calls)
+            agent_data.tool_calls = tool_calls
         invalid = self._classify_invalid_tool_request(
             response_text,
             tool_calls,
@@ -233,12 +264,23 @@ class GrepSeekAgentLoop(ToolAgentLoop):
         )
         if invalid is None:
             if not tool_calls:
+                if getattr(self, "answer_only_reward", False) and state == AgentState.TERMINATED:
+                    # Only inspect this assistant turn. Tool observations, discarded
+                    # calls and prior thoughts must never supply an answer.
+                    text = response_text
+                    if force_final_answer and self.prefill_final_answer_at_tool_limit:
+                        text = _FINAL_ANSWER_PREFIX + text
+                    answers = re.findall(r"<answer>(.*?)</answer>", text, re.DOTALL)
+                    agent_data.extra_fields["answer_only_prediction"] = answers[-1].strip() if answers else ""
                 agent_data.extra_fields["natural_answer_emitted"] = bool(
                     not force_final_answer and "<answer>" in response_text and "</answer>" in response_text
                 )
             return state
 
         return await self._terminate_invalid_tool_request(agent_data, invalid)
+
+    def _select_tool_calls(self, agent_data, tool_calls):
+        return tool_calls
 
     def _tool_budget_exhausted(self, agent_data: AgentData) -> bool:
         return bool(
@@ -283,7 +325,9 @@ class GrepSeekAgentLoop(ToolAgentLoop):
             and agent_data.user_turns + 1 >= self.max_user_turns
         )
         if reaches_tool_limit:
-            response.text = _add_final_answer_instruction(response.text)
+            instruction = (_SHORT_ANSWER_INSTRUCTION if getattr(self, "short_final_answer", False)
+                           else _FINAL_ANSWER_INSTRUCTION)
+            response.text = _add_final_answer_instruction(response.text, instruction)
             agent_data.extra_fields["force_final_answer_next_turn"] = True
         return response, reward, result
 
@@ -324,6 +368,8 @@ class GrepSeekAgentLoop(ToolAgentLoop):
         # The mask counts only sampled model tokens, excluding observations and
         # injected final-answer prefixes. This is reward metadata only.
         output.extra_fields["generated_token_count"] = sum(output.response_mask)
+        if getattr(self, "answer_only_reward", False):
+            output.extra_fields.setdefault("answer_only_prediction", "")
         output.extra_fields.setdefault("tool_call_attempt_count", 0)
         output.extra_fields.setdefault("turn_think_token_counts", [])
         # Flag whether the trajectory was cut off at the response_length budget.

@@ -85,7 +85,7 @@ def export_inputs(args):
 
 def client_for(args):
     return RubricClient(dict(base_url=args.base_url, model=args.model, concurrency=args.concurrency,
-                             api_key_env="GREPSEEK_RUBRIC_API_KEY", retries=2, timeout=90,
+                             api_key_env="GREPSEEK_RUBRIC_API_KEY", retries=2, timeout=getattr(args, "timeout", 90),
                              audit_path=str(Path(args.output).parent / "preparation_requests.jsonl")))
 
 
@@ -136,14 +136,25 @@ async def initialize(args):
               "Preserve the five template ids and revision=0; improve their observable definitions, conditions and exceptions. "
               "Return only {rubrics: [five complete items]}, with exactly the same item fields as the template. "
               "Do not prescribe a fixed tool order or mandatory tool mixing. Distinguish scope/no_hits, errors, truncation, "
-              "entity identity, evidence linkage, necessary recovery and justified stopping. Tool interface: frozen dense top-3; "
-              "shell scope=corpus or an immutable candidate_set_id; 5 total calls and 1024 observation tokens per call.")
+              "entity identity, evidence linkage, necessary recovery and justified stopping. ")
+    retrieval_mode = getattr(args, "retrieval_mode", "hybrid")
+    if retrieval_mode == "dense":
+        prompt += ("The only available tool is dense_search(query), a frozen top-3 passage search. "
+                   "There are up to 5 calls and 1024 observation tokens per call. Adapt every template item to "
+                   "these observations. Remove obligations or exceptions involving shell, candidate scopes, "
+                   "or any tool the actor cannot call. A query refinement and a necessary bridge can be useful "
+                   "even if a previous passage contained the answer string. Keep each item's core objective.")
+    else:
+        prompt += ("Tool interface: frozen dense top-3; shell scope=corpus or an immutable candidate_set_id; "
+                   "5 total calls and 1024 observation tokens per call.")
 
     def validate(value):
         if set(value) != {"rubrics"}:
             raise RubricError("Initializer must return only rubrics")
-        snapshot = validate_snapshot({**template, "rubrics": value["rubrics"],
-            "origin": f"offline_model:{args.model};training_questions_sha256:{digest(questions)}"})
+        origin = f"offline_model:{args.model};training_questions_sha256:{digest(questions)}"
+        if retrieval_mode == "dense":
+            origin += ";retrieval_mode:dense"
+        snapshot = validate_snapshot({**template, "rubrics": value["rubrics"], "origin": origin})
         if {r["id"] for r in snapshot["rubrics"]} != {r["id"] for r in template["rubrics"]} or any(r["revision"] for r in snapshot["rubrics"]):
             raise RubricError("Initializer must preserve the five ids at revision zero")
         return snapshot
@@ -213,6 +224,8 @@ def main():
         command.add_argument("--base-url", default=os.environ.get("GREPSEEK_RUBRIC_URL", "http://127.0.0.1:8100/v1"))
         command.add_argument("--model", default=os.environ.get("GREPSEEK_RUBRIC_MODEL", "qwen38-27b-stop-judge"))
         command.add_argument("--concurrency", type=int, default=16)
+        if name in {"initialize", "prepare-calibration", "replay"}:
+            command.add_argument("--timeout", type=float, default=90)
         if name in {"check", "replay"}:
             command.add_argument("--calibration", default="")
         if name == "check":
@@ -226,6 +239,8 @@ def main():
             command.add_argument("--question-limit", type=int, default=64)
         if name in {"initialize", "export-inputs"}:
             command.add_argument("--train-file", required=True)
+        if name == "initialize":
+            command.add_argument("--retrieval-mode", choices=("hybrid", "dense"), default="hybrid")
         if name == "export-inputs":
             command.add_argument("--limit", type=int, default=128)
     args = parser.parse_args()

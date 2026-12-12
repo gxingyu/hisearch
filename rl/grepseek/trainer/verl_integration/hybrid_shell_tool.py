@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from typing import Any
 
 from grepseek.trainer.verl_integration.search_corpus_tool import SearchCorpusTool, ToolError
+from grepseek.trainer.verl_integration.tool_executors import run_shell
 from inference.retrieval_env.candidate_executor import execute_candidate_pipeline
 from inference.retrieval_env.schemas import validate_parameters
 from inference.retrieval_env.sessions import CandidateError
@@ -49,8 +49,8 @@ class HybridShellTool(SearchCorpusTool):
             candidates = session.resolve(scope["candidate_set_id"], agent_data.request_id)
             if self._tokenizer is None:
                 raise RuntimeError("HybridShellTool requires the actor tokenizer")
-            payload = await asyncio.get_running_loop().run_in_executor(
-                self._executor,
+            payload, _ = await run_shell(
+                self._executor, self._shell_workers,
                 lambda: execute_candidate_pipeline(
                     parameters["command"],
                     candidates.path,

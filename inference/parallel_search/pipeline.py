@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
@@ -176,6 +176,13 @@ def classify(stages: list[Stage]) -> Plan:
             strategy=Strategy.FALLBACK, stages=tuple(stages),
             fallback_reason=f"first stage is {head.prog!r}, not rg/grep",
         )
+
+    # Extra operands can be input filenames. rg then prefixes matches with
+    # the path, which would leak shard names and change the next filter.
+    # Ambiguous option arguments are safe to run on the original file too.
+    if sum(not arg.startswith("-") for arg in head.tokens[1:]) > 2:
+        return Plan(strategy=Strategy.FALLBACK, stages=tuple(stages),
+                    fallback_reason="possible multiple input files")
 
     # Detect special tails.
     last = stages[-1]

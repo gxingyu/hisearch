@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+from .literal_index import LiteralIndex, missing_file_key
 from .pipeline import Plan, Strategy, classify, parse_pipeline
 from .runners import STRATEGY_DISPATCH
 from .subprocesses import OUTPUT_TRUNCATION_MARKER, bound_output, run_pipeline
@@ -36,6 +37,8 @@ class EngineStats:
     duration_s: float = 0.0
     cache_status: str = "disabled"
     first_stage_cache_status: str = "disabled"
+    queue_s: float = 0.0
+    literal_index: bool = False
 
 
 class ShardedSearchEngine:
@@ -58,6 +61,7 @@ class ShardedSearchEngine:
         fallback_corpus_file: str,
         timeout: float = 60.0,
         log_path: Optional[str] = None,
+        shard_workers: int = 4,
     ):
         if not os.path.isdir(shard_dir):
             raise FileNotFoundError(f"shard_dir does not exist: {shard_dir}")
@@ -83,6 +87,10 @@ class ShardedSearchEngine:
             if not os.path.isfile(sf):
                 raise FileNotFoundError(f"shard listed in manifest is missing: {sf}")
 
+        if shard_workers < 1 or n_shards < 1:
+            raise ValueError("shard_workers and n_shards must be positive")
+        self.shard_workers = min(n_shards, shard_workers)
+        self.literal_index: LiteralIndex | None = None
         self._shard_files = shard_files
         self._n_shards = n_shards
         self._fallback_corpus_file = fallback_corpus_file
@@ -124,10 +132,24 @@ class ShardedSearchEngine:
             return corpus_token, None
         return corpus_token, classify(stages)
 
+    def indexed_file_key(self, command: str) -> str | None:
+        if self.literal_index is None:
+            return None
+        return missing_file_key(command, self._fallback_corpus_file)
+
     def describe(self) -> str:
         return (f"ShardedSearchEngine(n_shards={self._n_shards}, "
+                f"shard_workers={self.shard_workers}, literal_index={self.literal_index is not None}, "
                 f"shard_dir={os.path.dirname(self._shard_files[0])!r}, "
                 f"fallback={self._fallback_corpus_file!r})")
+
+    def build_literal_index(self, budget: int) -> None:
+        """Optional daemon startup optimization. Retain the bounded rg path on failure."""
+        if budget > 0:
+            try:
+                self.literal_index = LiteralIndex(self._shard_files, budget, min(4, self.shard_workers))
+            except (MemoryError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                logger.warning("literal index unavailable, using bounded shard scans: %s", exc)
 
     def warm_cache(self, chunk_size: int = 8 << 20) -> int:
         """Read every shard once so the first query starts warm.
@@ -147,14 +169,15 @@ class ShardedSearchEngine:
 
     # -----------------------------------------------------------------------
 
-    def execute(self, command: str, env: Optional[dict] = None, *, record: bool = True
-                ) -> tuple[str, int]:
+    def execute(self, command: str, env: Optional[dict] = None, *, record: bool = True,
+                timeout: float | None = None) -> tuple[str, int]:
         """Run `command`. Returns (stdout, returncode).
 
         The returncode follows the same convention `subprocess.run` would
         produce on the un-sharded path (0 = success; non-zero = error or no
         matches for rg-style pipelines).
         """
+        timeout = self._timeout if timeout is None else timeout
         # Identify which corpus token appears in the command. If neither
         # appears (e.g. model issued `ls` without referencing the corpus), we
         # have nothing to shard — fall back.
@@ -164,7 +187,7 @@ class ShardedSearchEngine:
                 corpus_token = tok
                 break
         if corpus_token is None:
-            return self._run_fallback(command, env, "no corpus token in command", record=record)
+            return self._run_fallback(command, env, "no corpus token in command", record=record, timeout=timeout)
 
         # Parse + classify.
         try:
@@ -172,21 +195,25 @@ class ShardedSearchEngine:
         except ValueError as exc:
             # Parse failure: the validator upstream of us should already have
             # caught this. Defensive fallback so the engine never crashes.
-            return self._run_fallback(command, env, f"parse error: {exc}", record=record)
+            return self._run_fallback(command, env, f"parse error: {exc}", record=record, timeout=timeout)
         plan = classify(stages)
 
         if plan.strategy == Strategy.FALLBACK:
-            return self._run_fallback(command, env, plan.fallback_reason, record=record)
+            return self._run_fallback(command, env, plan.fallback_reason, record=record, timeout=timeout)
 
         runner = STRATEGY_DISPATCH[plan.strategy]
         started = time.monotonic()
-        stdout, rc = runner(
-            plan,
-            shard_files=self._shard_files,
-            corpus_token=corpus_token,
-            timeout=self._timeout,
-            env=env,
-        )
+        try:
+            stdout, rc = runner(
+                plan,
+                shard_files=self._shard_files,
+                corpus_token=corpus_token,
+                timeout=timeout,
+                env=env,
+                workers=self.shard_workers,
+            )
+        except subprocess.TimeoutExpired:
+            stdout, rc = "", -1
         stdout = bound_output(stdout)
         duration_s = time.monotonic() - started
         self.last_stats = EngineStats(
@@ -200,7 +227,7 @@ class ShardedSearchEngine:
 
     # -----------------------------------------------------------------------
 
-    def _run_fallback(self, command: str, env: Optional[dict], reason: str, *, record: bool = True
+    def _run_fallback(self, command: str, env: Optional[dict], reason: str, *, record: bool, timeout: float
                       ) -> tuple[str, int]:
         """Execute against the single corpus file (same path as today).
 
@@ -208,13 +235,15 @@ class ShardedSearchEngine:
         we cwd into the directory holding the fallback file and substitute
         the logical name → actual basename, matching inference.tools behavior.
         """
-        cmd = command.replace("corpus.jsonl", self._fallback_basename)
+        # RL already expands corpus.jsonl to wiki_corpus.jsonl before dispatch.
+        token = next((t for t in _KNOWN_CORPUS_TOKENS if t in command), None)
+        cmd = command.replace(token, self._fallback_basename) if token else command
         started = time.monotonic()
         try:
             proc = run_pipeline(
                 cmd,
                 cwd=self._fallback_dir,
-                timeout=self._timeout, env=env,
+                timeout=timeout, env=env,
             )
             stdout, rc = proc.stdout or "", proc.returncode
             if proc.truncated:
@@ -247,6 +276,8 @@ class ShardedSearchEngine:
             duration_s=stats.duration_s,
             cache_status=stats.cache_status,
             first_stage_cache_status=stats.first_stage_cache_status,
+            queue_s=stats.queue_s,
+            literal_index=stats.literal_index,
         )
 
     def _log(
@@ -258,6 +289,8 @@ class ShardedSearchEngine:
         duration_s: float,
         cache_status: str = "disabled",
         first_stage_cache_status: str = "disabled",
+        queue_s: float = 0.0,
+        literal_index: bool = False,
     ) -> None:
         if not self._log_path:
             return
@@ -271,6 +304,8 @@ class ShardedSearchEngine:
                 "duration_s": duration_s,
                 "cache_status": cache_status,
                 "first_stage_cache_status": first_stage_cache_status,
+                "queue_s": queue_s,
+                "literal_index": literal_index,
             }, ensure_ascii=False) + "\n"
             with self._log_lock:
                 with open(self._log_path, "a", encoding="utf-8") as f:

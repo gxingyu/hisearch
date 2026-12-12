@@ -15,11 +15,11 @@ Protocol: length-prefixed JSON, both directions.
     <8-byte big-endian uint64 length><utf-8 JSON body>
 
 Request body:
-    {"command": str, "env_overrides": dict | None}
+    {"command": str, "env_overrides": dict | None, "deadline": float | None}
 Response body:
     {"stdout": str, "returncode": int, "strategy": str,
      "fallback_reason": str, "cache_status": str,
-     "first_stage_cache_status": str}
+     "first_stage_cache_status": str, "queue_s": float, "literal_index": bool}
 
 Launch standalone:
     python -m inference.parallel_search.daemon \\
@@ -106,6 +106,7 @@ class _SearchValue:
     strategy: str
     fallback_reason: str = ""
     first_stage_cache_status: str = "not_eligible"
+    literal_index: bool = False
 
 
 class SearchCoordinator:
@@ -122,17 +123,26 @@ class SearchCoordinator:
     ) -> None:
         self.engine = engine
         self.query_slots = query_slots
-        self.first_stage_max_entry_bytes = first_stage_max_entry_bytes
+        self.first_stage_max_entry_bytes = min(first_stage_cache_bytes, first_stage_max_entry_bytes)
         self.result_cache = SingleFlightLRU[_SearchValue](
             result_cache_bytes,
-            lambda value: len(value.stdout.encode("utf-8")) + 256,
+            lambda value: sys.getsizeof(value.stdout) + 512,
+            key_weight_fn=self._key_bytes,
         )
         self.first_stage_cache = SingleFlightLRU[BoundedPrefixResult](
             first_stage_cache_bytes,
-            lambda value: 1 if value.overflow else len(value.stdout.encode("utf-8")) + 256,
+            lambda value: sys.getsizeof(value.stdout) + 512,
+            key_weight_fn=self._key_bytes,
         )
         self._request_count = 0
         self._count_lock = threading.Lock()
+
+    @staticmethod
+    def _key_bytes(key) -> int:
+        command, environment = key[:2]
+        return sys.getsizeof(command) + sum(
+            sys.getsizeof(k) + sys.getsizeof(v) + 64 for k, v in environment
+        )
 
     @staticmethod
     def _environment_key(env_overrides: dict | None) -> tuple[tuple[str, str], ...]:
@@ -149,15 +159,47 @@ class SearchCoordinator:
         command: str,
         env: dict | None,
         env_overrides: dict | None,
+        deadline: float | None = None,
     ) -> tuple[_SearchValue, EngineStats]:
         started = time.monotonic()
         environment_key = self._environment_key(env_overrides)
-        cache_key = (command, environment_key)
+        file_key = self.engine.indexed_file_key(command)
+        # Prefixed lines cannot share a result with ordinary single-file rg.
+        cache_key = (file_key, environment_key, True) if file_key else (command, environment_key)
 
-        value, cache_status = self.result_cache.get_or_compute(
-            cache_key,
-            lambda: self._execute_uncached(command, env, environment_key),
-        )
+        queue_s = 0.0
+        expires = started + self.engine.timeout
+        if deadline is not None:
+            expires = min(deadline, expires)
+
+        def produce():
+            # Only the single-flight leader takes a slot. Hold it through
+            # downstream filtering, including on a first-stage cache hit.
+            nonlocal queue_s
+            acquired = self.query_slots.acquire(timeout=max(0, expires - time.monotonic()))
+            queue_s = time.monotonic() - started
+            try:
+                if not acquired or time.monotonic() >= expires:
+                    return _SearchValue("", -1, "timeout", "query queue deadline"), False
+                if file_key is not None:
+                    token, plan = self.engine.classify_command(file_key)
+                    if token and plan:
+                        result = self.engine.literal_index.search(
+                            plan, token, expires - time.monotonic(), with_filename=True
+                        )
+                        if result is not None:
+                            stdout, rc = result
+                            return _SearchValue(stdout, rc, plan.strategy.value, literal_index=True), rc != -1
+                    # If the index declines the key, only run the original
+                    # command and never cache its output under another name.
+                    value, _ = self._execute_uncached(command, env, environment_key, expires)
+                    return value, False
+                return self._execute_uncached(command, env, environment_key, expires)
+            finally:
+                if acquired:
+                    self.query_slots.release()
+
+        value, cache_status = self.result_cache.get_or_compute(cache_key, produce)
         first_stage_status = (
             value.first_stage_cache_status if cache_status == "miss" else "not_checked"
         )
@@ -168,6 +210,8 @@ class SearchCoordinator:
             duration_s=time.monotonic() - started,
             cache_status=cache_status,
             first_stage_cache_status=first_stage_status,
+            queue_s=queue_s,
+            literal_index=value.literal_index and cache_status == "miss",
         )
         self.engine.record_query(command, value.returncode, stats)
         self._maybe_log_cache_stats()
@@ -178,9 +222,15 @@ class SearchCoordinator:
         command: str,
         env: dict | None,
         environment_key: tuple[tuple[str, str], ...],
+        deadline: float,
     ) -> tuple[_SearchValue, bool]:
         corpus_token, raw_plan = self.engine.classify_command(command)
         plan = raw_plan if isinstance(raw_plan, Plan) else None
+        if self.engine.literal_index is not None and plan and corpus_token:
+            result = self.engine.literal_index.search(plan, corpus_token, deadline - time.monotonic())
+            if result is not None:
+                stdout, rc = result
+                return _SearchValue(stdout, rc, plan.strategy.value, literal_index=True), rc != -1
         if (
             corpus_token is not None
             and plan is not None
@@ -194,13 +244,15 @@ class SearchCoordinator:
             )
             prefix, first_stage_status = self.first_stage_cache.get_or_compute(
                 first_stage_key,
-                lambda: self._scan_first_stage(plan, corpus_token, env),
+                lambda: self._scan_first_stage(plan, corpus_token, env, deadline),
             )
-            if not prefix.overflow and prefix.returncode != -1:
+            if prefix.returncode == -1 or time.monotonic() >= deadline:
+                return _SearchValue("", -1, plan.strategy.value, first_stage_cache_status="timeout"), False
+            if not prefix.overflow:
                 stdout, returncode = run_stages_on_text(
                     plan.stages[1:],
                     prefix.stdout,
-                    timeout=self.engine.timeout,
+                    timeout=deadline - time.monotonic(),
                     env=env,
                 )
                 value = _SearchValue(
@@ -210,17 +262,14 @@ class SearchCoordinator:
                     first_stage_cache_status=first_stage_status,
                 )
                 return value, returncode != -1
-            first_stage_status = (
-                f"{first_stage_status}_too_large"
-                if prefix.overflow
-                else f"{first_stage_status}_failed"
-            )
+            first_stage_status += "_too_large"
         else:
             first_stage_status = "not_eligible"
 
-        with self.query_slots:
-            stdout, returncode = self.engine.execute(command, env=env, record=False)
-            engine_stats = self.engine.last_stats
+        stdout, returncode = self.engine.execute(
+            command, env=env, record=False, timeout=deadline - time.monotonic(),
+        )
+        engine_stats = self.engine.last_stats
         value = _SearchValue(
             stdout=bound_output(stdout),
             returncode=returncode,
@@ -235,16 +284,17 @@ class SearchCoordinator:
         plan: Plan,
         corpus_token: str,
         env: dict | None,
+        deadline: float,
     ) -> tuple[BoundedPrefixResult, bool]:
-        with self.query_slots:
-            result = run_first_stage_bounded(
-                plan.stages[0],
-                shard_files=self.engine.shard_files,
-                corpus_token=corpus_token,
-                timeout=self.engine.timeout,
-                env=env,
-                max_bytes=self.first_stage_max_entry_bytes,
-            )
+        result = run_first_stage_bounded(
+            plan.stages[0],
+            shard_files=self.engine.shard_files,
+            corpus_token=corpus_token,
+            timeout=deadline - time.monotonic(),
+            env=env,
+            max_bytes=self.first_stage_max_entry_bytes,
+            workers=self.engine.shard_workers,
+        )
         cacheable = result.overflow or result.returncode != -1
         return result, cacheable
 
@@ -265,6 +315,7 @@ class SearchCoordinator:
 class _Handler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         sock: socket.socket = self.request
+        sock.settimeout(self.server.engine.timeout + 10)
         # Keep the connection open for many requests (typical eval worker
         # reuses the same socket). A dropped peer closes the loop cleanly.
         while True:
@@ -284,13 +335,15 @@ class _Handler(socketserver.BaseRequestHandler):
             if env_overrides:
                 env = {**os.environ, **env_overrides}
             try:
-                value, stats = self.server.search.execute(cmd, env, env_overrides)
+                value, stats = self.server.search.execute(cmd, env, env_overrides, msg.get("deadline"))
                 send_msg(sock, {
                     "stdout": value.stdout,
                     "returncode": value.returncode,
                     "strategy": stats.strategy,
                     "fallback_reason": stats.fallback_reason,
                     "duration_s": stats.duration_s,
+                    "queue_s": stats.queue_s,
+                    "literal_index": stats.literal_index,
                     "cache_status": stats.cache_status,
                     "first_stage_cache_status": stats.first_stage_cache_status,
                 })
@@ -314,7 +367,23 @@ class _Handler(socketserver.BaseRequestHandler):
 class _ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 256
+    request_queue_size = 64
+
+    def process_request(self, request, client_address):
+        # Leave excess clients on the bounded Unix listen backlog instead of
+        # allocating a thread and an in-flight cache entry per connection.
+        self._connections.acquire()
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
 
     def __init__(self, server_address: str, RequestHandlerClass, engine,
                  max_inflight_queries: int = 1,
@@ -325,6 +394,7 @@ class _ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSe
         self.engine = engine
         if max_inflight_queries < 1:
             raise ValueError("max_inflight_queries must be >= 1")
+        self._connections = threading.BoundedSemaphore(max(32, max_inflight_queries))
         self.query_slots = threading.BoundedSemaphore(max_inflight_queries)
         self.search = SearchCoordinator(
             engine,
@@ -410,13 +480,17 @@ def _main() -> int:
     p.add_argument("--corpus", required=True,
                    help="absolute path to fallback corpus file (e.g. wiki_corpus.jsonl)")
     p.add_argument("--timeout", type=float, default=60.0,
-                   help="per-call subprocess timeout (seconds)")
+                   help="query deadline including daemon queue time (seconds)")
     p.add_argument("--engine_log", default=None,
                    help="optional jsonl path for per-call engine telemetry")
     p.add_argument("--pid_file", default=None,
                    help="optional path to write the daemon's PID")
     p.add_argument("--max-inflight-queries", type=int, default=1,
                    help="maximum concurrent whole-query shard fan-outs (default: 1)")
+    p.add_argument("--shard-workers", type=int, default=4,
+                   help="maximum simultaneous shard pipelines per query")
+    p.add_argument("--literal-index-mb", type=int, default=0,
+                   help="build a fixed-string index within this MiB budget (0 disables)")
     p.add_argument("--result-cache-mb", type=int, default=512,
                    help="LRU capacity for complete command results (default: 512 MiB)")
     p.add_argument("--first-stage-cache-mb", type=int, default=2048,
@@ -438,8 +512,10 @@ def _main() -> int:
         fallback_corpus_file=args.corpus,
         timeout=args.timeout,
         log_path=args.engine_log,
+        shard_workers=args.shard_workers,
     )
-    if args.warmup:
+    engine.build_literal_index(args.literal_index_mb << 20)
+    if args.warmup and engine.literal_index is None:
         warmed = engine.warm_cache()
         logger.info("warmed %d bytes across %d shards", warmed, engine.n_shards)
     serve(

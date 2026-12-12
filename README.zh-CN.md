@@ -1,6 +1,6 @@
 # HiSearch
 
-面向知识问答的混合检索智能体：共享策略自主选择 dense 语义检索、shell 直接语料搜索、检索范围与停止时机，训练流程包含多轨迹 SFT 和可选的 rubric-based GSPO。
+HiSearch 面向知识问答，由同一策略自主选择 Dense 语义检索、Shell 直接语料搜索、检索范围与停止时机。训练流程支持多轨迹 SFT、基于答案奖励的 GRPO 和可选过程奖励的 GSPO。
 
 完整安装和运行命令见 [英文 README](README.md)。
 
@@ -10,9 +10,21 @@
 - **多轨迹 SFT：**teacher 真实执行自由选择、dense 起手、shell 起手以及两类单工具策略。通过答案与可见证据审查后，导出带双工具 schema 的 messages；同一问题的轨迹留在同一数据划分。自动审查仍有漏判边界，需要人工复核。
 - **Rubric RL：**沿用 GRPO 组优势与 GSPO loss，合法轨迹奖励严格为 `F1 + 0.1 × 五条标准中的通过数`，上限 1.5。每个 outer step 与全部补采冻结同一版本，更新后至多修订一条，通过语义与独立训练参考面板检查后于下一步生效。
 
+## Qwen3.5-4B 与纯 Dense 入口
+
+| 用途 | 脚本 | 默认行为 |
+| --- | --- | --- |
+| 原生 XML 双工具 | `run_gspo_hybrid_4b_native_optimized.sh` | 8 卡，仅验证。优先执行首个有效调用，工具预算耗尽后要求简答 |
+| 双工具 GRPO | `run_grpo_hybrid_4b_120.sh` | 立即启动 8 卡训练，共 120 步，每 40 步验证并保存 |
+| 纯 Dense GSPO | `run_gspo_dense_rubric.sh` | 4 张策略卡，显式选择 `--reference-rollouts` 或 `--train` |
+
+前两个入口默认从 `models/Qwen3.5-4B` 加载原始权重，可用 `GREPSEEK_MODEL_PATH` 指定模型目录。
+运行前请核对[模型和数据路径、资源保护阈值](rl/README.md#native-qwen35-4b-tools)及[检索索引要求](inference/README.md)。
+纯 Dense 训练需要单独准备[裁判和训练参考面板](docs/rubric_rl.md#dense-only-gspo)。
+
 ## 当前验证范围
 
-混合检索、SFT 和纯结果奖励 RL 有历史运行记录。动态 rubric 路径完成 CPU/mock 接线测试；真实裁判校准、正式 rubric RL 训练收益和匹配消融仍待验证。附带五条标准是人工 bootstrap 模板。参见[发布状态](docs/release_status.md)。
+混合检索、SFT、纯结果奖励 RL 和纯 Dense 动态 rubric 训练有历史运行记录。本次发布在 CPU 上测试代码和启动配置，未重新训练。现有实验尚不足以单独确定过程奖励的收益。仓库附带的五条标准为人工初始模板。参见[发布状态](docs/release_status.md)。
 
 ## 快速离线检查
 

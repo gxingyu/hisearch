@@ -11,15 +11,16 @@ All runners take:
       the per-shard absolute path for this token in each subshell.
     - timeout, env
 
-Returns (stdout, returncode). returncode != 0 only when ALL per-shard
-subshells fail; partial failures are surfaced via stderr but the pipeline
-keeps going (matches the single-file `set -o pipefail`-off default).
+Returns (stdout, returncode). A required shard timing out invalidates the
+query so that incomplete results are never cached. Other statuses follow
+the final command in each pipeline (pipefail is off).
 """
 from __future__ import annotations
 
 import os
 import subprocess
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Iterable
@@ -61,28 +62,56 @@ def _run_one(cmd: str, timeout: float, env: dict | None) -> tuple[str, str, int]
         return "", f"[shard timed out after {timeout}s]\n", -1
 
 
-def _run_parallel(per_shard_cmds: list[str], timeout: float, env: dict | None
-                  ) -> list[tuple[str, str, int]]:
-    """Run a per-shard command list in parallel, preserving input order in
-    the returned list. Uses threads (not processes) because each underlying
-    `subprocess.run` already forks — adding a process pool on top would just
-    double-fork without speedup.
+def _ordered_shards(commands, run, timeout, workers, stop):
+    """Keep a bounded window in flight, consume in file order and stop early.
+
+    Every window shares the original deadline. Waiting for a future never
+    causes another wave of commands to start after the timeout.
     """
-    results: list[tuple[str, str, int] | None] = [None] * len(per_shard_cmds)
-    # max_workers = len(per_shard_cmds): we want all shards in flight at once.
-    with ThreadPoolExecutor(max_workers=max(1, len(per_shard_cmds))) as pool:
-        futures = {pool.submit(_run_one, c, timeout, env): i
-                   for i, c in enumerate(per_shard_cmds)}
-        for fut in futures:
-            i = futures[fut]
-            results[i] = fut.result()
-    # Cast away the Optional; ThreadPoolExecutor.future is always resolved here.
-    return [r for r in results if r is not None]  # type: ignore[return-value]
+    deadline = time.monotonic() + timeout
+    pending = deque()
+    results = []
+    commands = iter(commands)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            while len(pending) < workers:
+                command = next(commands, None)
+                if command is None:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                pending.append(pool.submit(run, command, remaining))
+            if not pending:
+                break
+            part = pending.popleft().result()
+            results.append(part)
+            if stop(part):
+                break
+    return results
+
+
+def _run_parallel(commands, timeout, env, workers, head_n=None):
+    remaining_lines = head_n
+
+    def done(part):
+        nonlocal remaining_lines
+        if part[2] == -1:
+            return True
+        if remaining_lines is not None:
+            remaining_lines -= part[0].count("\n")
+            return remaining_lines <= 0
+        return False
+
+    parts = _ordered_shards(commands, lambda cmd, t: _run_one(cmd, t, env), timeout, workers, done)
+    if any(rc == -1 for _, _, rc in parts):
+        raise subprocess.TimeoutExpired(commands[0], timeout)
+    return parts
 
 
 @dataclass(frozen=True)
 class BoundedPrefixResult:
-    stdout: str
+    stdout: bytes
     returncode: int
     overflow: bool
     duration_s: float
@@ -95,19 +124,17 @@ def _run_one_bounded(
     max_bytes: int,
 ) -> tuple[bytes, int, bool]:
     """Run one prefix scan while bounding captured output memory."""
-    bounded_cmd = f"{cmd} | head -c {max_bytes + 1}"
     try:
         proc = run_pipeline(
-            bounded_cmd,
+            cmd,
             timeout=timeout,
             text=False,
             env=env,
-            max_output_bytes=0,
+            max_output_bytes=max_bytes,
         )
     except subprocess.TimeoutExpired:
         return b"", -1, False
-    overflow = len(proc.stdout) > max_bytes
-    return proc.stdout[:max_bytes], proc.returncode, overflow
+    return proc.stdout, proc.returncode, proc.truncated
 
 
 def run_first_stage_bounded(
@@ -118,6 +145,7 @@ def run_first_stage_bounded(
     timeout: float,
     env: dict | None,
     max_bytes: int,
+    workers: int = 4,
 ) -> BoundedPrefixResult:
     """Scan a first ``rg`` stage once, retaining it only below ``max_bytes``.
 
@@ -131,40 +159,30 @@ def run_first_stage_bounded(
         _sub_corpus_token(first_stage.raw, corpus_token, shard_file)
         for shard_file in shard_files
     ]
-    with ThreadPoolExecutor(max_workers=max(1, len(commands))) as pool:
-        futures = [
-            pool.submit(_run_one_bounded, command, timeout, env, per_shard_limit)
-            for command in commands
-        ]
-        parts = [future.result() for future in futures]
-
-    if any(overflow for _, _, overflow in parts):
-        return BoundedPrefixResult(
-            stdout="",
-            returncode=0,
-            overflow=True,
-            duration_s=time.monotonic() - started,
+    try:
+        parts = _ordered_shards(
+            commands, lambda cmd, t: _run_one_bounded(cmd, t, env, per_shard_limit),
+            timeout, workers, lambda part: part[2] or part[1] == -1,
         )
+    except subprocess.TimeoutExpired:
+        return BoundedPrefixResult(b"", -1, False, time.monotonic() - started)
 
-    stdout_bytes = b"".join(output for output, _, _ in parts)
-    if len(stdout_bytes) > max_bytes:
-        return BoundedPrefixResult(
-            stdout="",
-            returncode=0,
-            overflow=True,
-            duration_s=time.monotonic() - started,
-        )
+    elapsed = time.monotonic() - started
+    if any(rc == -1 for _, rc, _ in parts):
+        return BoundedPrefixResult(b"", -1, False, elapsed)
+    if any(overflow for _, _, overflow in parts) or sum(len(p[0]) for p in parts) > max_bytes:
+        return BoundedPrefixResult(b"", 0, True, elapsed)
     return BoundedPrefixResult(
-        stdout=stdout_bytes.decode("utf-8"),
+        stdout=b"".join(output for output, _, _ in parts),
         returncode=0 if any(rc == 0 for _, rc, _ in parts) else parts[0][1],
         overflow=False,
-        duration_s=time.monotonic() - started,
+        duration_s=elapsed,
     )
 
 
 def run_stages_on_text(
     stages: Iterable[Stage],
-    stdin: str,
+    stdin: bytes,
     *,
     timeout: float,
     env: dict | None,
@@ -220,17 +238,17 @@ def _overall_rc(parts: list[tuple[str, str, int]]) -> int:
 # ---------------------------------------------------------------------------
 
 def run_concat(plan: Plan, *, shard_files: list[str], corpus_token: str,
-               timeout: float, env: dict | None) -> tuple[str, int]:
+               timeout: float, env: dict | None, workers: int = 4) -> tuple[str, int]:
     """Stateless pipeline; concat per-shard outputs in shard order."""
     pipeline_text = _stage_text(plan.stages)
     cmds = [_sub_corpus_token(pipeline_text, corpus_token, sf) for sf in shard_files]
-    parts = _run_parallel(cmds, timeout, env)
+    parts = _run_parallel(cmds, timeout, env, workers)
     stdout = "".join(p[0] for p in parts)
     return stdout, _overall_rc(parts)
 
 
 def run_head(plan: Plan, *, shard_files: list[str], corpus_token: str,
-             timeout: float, env: dict | None) -> tuple[str, int]:
+             timeout: float, env: dict | None, workers: int = 4) -> tuple[str, int]:
     """CONCAT pipeline ending in `head -n N`. Apply `head -n N` per shard
     (bounds memory), concat, then trim again to N lines total."""
     assert plan.head_n is not None
@@ -241,7 +259,7 @@ def run_head(plan: Plan, *, shard_files: list[str], corpus_token: str,
     # to N lines per shard. After concat we'll have at most N * len(shards).
     pipeline_text = _stage_text(plan.stages)
     cmds = [_sub_corpus_token(pipeline_text, corpus_token, sf) for sf in shard_files]
-    parts = _run_parallel(cmds, timeout, env)
+    parts = _run_parallel(cmds, timeout, env, workers, head_n=n)
 
     # Concat in shard order, then re-head to N (lines, not bytes — matches
     # `head -n N` semantics).
@@ -266,7 +284,7 @@ def run_head(plan: Plan, *, shard_files: list[str], corpus_token: str,
 
 
 def run_count(plan: Plan, *, shard_files: list[str], corpus_token: str,
-              timeout: float, env: dict | None) -> tuple[str, int]:
+              timeout: float, env: dict | None, workers: int = 4) -> tuple[str, int]:
     """CONCAT pipeline ending in `wc -l`. Sum the per-shard counts.
 
     Each per-shard call returns "<n>\n" (the body of `wc -l` output when
@@ -274,7 +292,7 @@ def run_count(plan: Plan, *, shard_files: list[str], corpus_token: str,
     """
     pipeline_text = _stage_text(plan.stages)
     cmds = [_sub_corpus_token(pipeline_text, corpus_token, sf) for sf in shard_files]
-    parts = _run_parallel(cmds, timeout, env)
+    parts = _run_parallel(cmds, timeout, env, workers)
 
     total = 0
     for stdout, _stderr, rc in parts:
@@ -293,7 +311,7 @@ def run_count(plan: Plan, *, shard_files: list[str], corpus_token: str,
 
 
 def run_sort_head(plan: Plan, *, shard_files: list[str], corpus_token: str,
-                  timeout: float, env: dict | None) -> tuple[str, int]:
+                  timeout: float, env: dict | None, workers: int = 4) -> tuple[str, int]:
     """CONCAT-body ending in `sort [| uniq] | head -n N`.
 
     Per shard: run [body] | sort | head -n N (uniq skipped per-shard — it'd
@@ -304,6 +322,7 @@ def run_sort_head(plan: Plan, *, shard_files: list[str], corpus_token: str,
     assert plan.head_n is not None
     n = plan.head_n
 
+    deadline = time.monotonic() + timeout
     # Split the stages: everything up to (but not including) the trailing
     # `sort` is the per-shard body; we re-assemble the per-shard pipeline as
     # `<body> | sort | head -n N`.
@@ -314,12 +333,12 @@ def run_sort_head(plan: Plan, *, shard_files: list[str], corpus_token: str,
         # Pathological case (`sort | uniq | head -n 3` with no upstream
         # filter) — would need to read the whole corpus into sort. Bail.
         return run_concat(plan, shard_files=shard_files, corpus_token=corpus_token,
-                          timeout=timeout, env=env)
+                          timeout=timeout, env=env, workers=workers)
 
     per_shard_pipeline_template = _stage_text(body) + f" | sort | head -n {n}"
     cmds = [_sub_corpus_token(per_shard_pipeline_template, corpus_token, sf)
             for sf in shard_files]
-    parts = _run_parallel(cmds, timeout, env)
+    parts = _run_parallel(cmds, timeout, env, workers)
 
     # Write each shard's partial-sorted output to a tempfile so `sort -m`
     # can merge them. Could also pipe via process-substitution but tempfiles
@@ -342,7 +361,7 @@ def run_sort_head(plan: Plan, *, shard_files: list[str], corpus_token: str,
         merge_cmd += f" | head -n {n}"
         try:
             mproc = run_pipeline(
-                merge_cmd, timeout=timeout, env=env,
+                merge_cmd, timeout=deadline - time.monotonic(), env=env,
             )
             stdout = mproc.stdout or ""
             if mproc.truncated:

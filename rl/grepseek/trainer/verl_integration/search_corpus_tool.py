@@ -16,19 +16,19 @@ inside every model-visible observation and inflated rollout contexts.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
 import re
 import shlex
 import subprocess
+from functools import lru_cache
 from typing import Any, Optional
 from uuid import uuid4
 
 from inference.parallel_search.subprocesses import OUTPUT_TRUNCATION_MARKER, run_pipeline
 from inference.shell_syntax import split_pipeline
-from grepseek.trainer.verl_integration.tool_executors import get_tool_executor
+from grepseek.trainer.verl_integration.tool_executors import get_tool_executor, run_batched_shell, run_shell
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -234,6 +234,14 @@ def _execute_pipeline(
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=8)
+def _daemon_client(socket_path: str, timeout: float):
+    # Each execute opens its own socket. Probe once per worker, not once per rollout.
+    from inference.parallel_search import DaemonClient
+
+    return DaemonClient(socket_path=socket_path, timeout=timeout)
+
+
 class SearchCorpusTool:
     """VERL tool for shell pipelines against the local Wikipedia corpus."""
 
@@ -260,7 +268,8 @@ class SearchCorpusTool:
             )
         self.timeout_seconds: float = float(config.get("timeout_seconds", 180.0))
         self.max_output_tokens: int = int(config.get("max_output_tokens", 1024))
-        self._executor = get_tool_executor("shell", int(config.get("executor_workers", 16)))
+        self._shell_workers = int(config.get("executor_workers", 16))
+        self._executor = get_tool_executor("shell", self._shell_workers)
         self.engine = self._build_search_engine(config, self.corpus_root)
 
         # Tokenizer is INJECTED by GrepSeekAgentLoop.__init__ after tool
@@ -281,15 +290,13 @@ class SearchCorpusTool:
         if mode in ("", "none", "off"):
             return None
         if mode == "daemon":
-            from inference.parallel_search import DaemonClient
-
             socket_path = os.environ.get("GREPSEEK_SEARCH_SOCKET", "").strip()
             if not socket_path:
                 raise ValueError(
                     "GREPSEEK_SEARCH_ENGINE=daemon requires "
                     "GREPSEEK_SEARCH_SOCKET"
                 )
-            return DaemonClient(
+            return _daemon_client(
                 socket_path=socket_path,
                 timeout=float(config.get("timeout_seconds", 180.0)) + 10.0,
             )
@@ -370,26 +377,36 @@ class SearchCorpusTool:
                 "is initialized correctly."
             )
 
-        # Execute the pipeline in a thread to avoid blocking the asyncio event loop.
-        loop = asyncio.get_event_loop()
-        payload = await loop.run_in_executor(
-            self._executor,
-            lambda: _execute_pipeline(
+        def execute_with_stats():
+            payload = _execute_pipeline(
                 command,
                 cwd=self.corpus_root,
                 timeout=self.timeout_seconds,
                 max_tokens=self.max_output_tokens,
                 tokenizer=self._tokenizer,
                 engine=self.engine,
-            ),
-        )
+            )
+            return payload, getattr(self.engine, "last_stats", None)
 
+        batch_metrics = {}
+        if self.engine is not None and getattr(kwargs.get("agent_data"), "batch_corpus_search", False):
+            key = (self.engine, self.corpus_root, command, self.timeout_seconds, self.max_output_tokens, id(self._tokenizer))
+            (payload, stats), waited, size, shared = await run_batched_shell(
+                self._executor, self._shell_workers, key, execute_with_stats
+            )
+            batch_metrics = {"search_batch_size": size, "search_shared": shared}
+        else:
+            (payload, stats), waited = await run_shell(self._executor, self._shell_workers, execute_with_stats)
         response_text = json.dumps(payload, ensure_ascii=False)
         metrics = {
+            **batch_metrics,
             "exit_code": payload["exit_code"],
             "timed_out": payload["timed_out"],
             "truncated": payload["truncated"],
+            "executor_wait_s": waited,
         }
+        if stats is not None:
+            metrics.update(search_s=stats.duration_s, search_queue_s=stats.queue_s, literal_index=stats.literal_index)
         return ToolResponse(text=response_text), 0.0, metrics
 
     async def calc_reward(self, instance_id: str, **kwargs: Any) -> float:

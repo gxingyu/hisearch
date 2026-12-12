@@ -12,10 +12,12 @@ experiment files and any old credentials are not carried into the new remote.
 - Shared dense/shell retrieval schemas, fixed dense top-3, original-byte corpus
   lookup and rollout-scoped candidate handles.
 - Sharded direct-corpus execution with caching, coalescing, bounded output,
-  timeout cleanup, and isolated tool executors.
+  timeout cleanup, an optional C literal index, and isolated tool executors.
 - Executed forward teacher trajectories, shared-prefix branching, visible
   evidence/chronology review, grouped SFT export, and SFT training launcher.
-- Hybrid policy dataset, agent loop, reward, configuration, and prompts.
+- Hybrid and dense-only datasets, agent loops, rewards and prompts. The
+  Qwen3.5-4B profiles include native XML tool calls and supervised execution
+  of the 120-step GRPO recipe.
 - Five maintained process rubrics: visible-event scoring, group fallback/masking,
   pre-filter statistics, reference calibration, one-item maintenance, versioning,
   offline preparation/replay, and checkpoint save/restore.
@@ -36,6 +38,12 @@ Modified upstream Python, shell, and YAML files carry a HiSearch modification
 notice. Existing copyright/license headers are retained. Two unit-test fixtures
 were aligned with the portable experiment name and the existing agent's
 `max_user_turns` field; the production training logic was unchanged.
+
+The December update follows the same source selection. The new launchers
+accept local model and data paths, use the active environment when no
+`.venv` exists and leave CPU affinity to the operator. The native launcher
+test uses a temporary model directory. Cluster-specific orchestration and
+the research workspace's private configuration remain outside this release.
 
 Excluded resources include corpus/model/index files, generated datasets,
 checkpoints, rollout and W&B logs, environment caches, binary assets, old

@@ -337,6 +337,8 @@ algorithm:
       retries: 2
       max_tokens: 3072
       max_input_chars: 250000
+      maintenance_token_budget: false
+      evidence_mode: verbatim
       disable_thinking: true
       cache_dir: ${algorithm.rubric.output_dir}/judge_cache
       audit_path: ${algorithm.rubric.output_dir}/judge_requests.jsonl

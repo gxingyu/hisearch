@@ -1,0 +1,12 @@
+- name: grepseek_hybrid_native_optimized_agent
+  _target_: grepseek.trainer.verl_integration.hybrid_agent_loop.HybridAgentLoop
+  native_tool_call_format: true
+  tool_limit_behavior: force_answer
+  force_final_answer_at_tool_limit: true
+  prefill_final_answer_at_tool_limit: true
+  final_answer_max_tokens: 256
+  short_final_answer: true
+  max_turn_tokens: 512
+  first_valid_tool_call: true
+  answer_only_reward: true
+  batch_corpus_search: true

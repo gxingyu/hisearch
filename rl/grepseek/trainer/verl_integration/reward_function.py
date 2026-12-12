@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import re
+import time as _time
 from typing import Any
 
 
@@ -31,8 +32,6 @@ _INVALID_TOOL_REQUEST_REASON_INDEX = {
 # Cached for 1 second of wall-clock to avoid hammering the filesystem on every
 # per-rollout reward call (~256×5 = 1280 calls per training step).
 # ---------------------------------------------------------------------------
-import os as _os
-import time as _time
 
 _STEP_CACHE: dict[str, tuple[float, int | None]] = {}
 _STEP_CACHE_TTL_S = 1.0
@@ -414,10 +413,17 @@ def grepseek_reward(
     )
     a_effective = a * _warmup_factor
 
-    format_input = solution_str
-    if not format_input.lstrip().startswith("<think>") and not format_input.lstrip().startswith("<reason>"):
-        format_input = "<think>\n" + format_input
-    format_pass, _ = _is_valid_sequence(format_input)
+    # Only the opt-in agent supplies this field, from its final assistant
+    # generation. Never search tool outputs for an answer or score raw text.
+    if "answer_only_prediction" in extra_info:
+        prediction = extra_info["answer_only_prediction"].strip()
+        format_pass = bool(prediction)
+    else:
+        format_input = solution_str
+        if not format_input.lstrip().startswith("<think>") and not format_input.lstrip().startswith("<reason>"):
+            format_input = "<think>\n" + format_input
+        format_pass, _ = _is_valid_sequence(format_input)
+        prediction = _extract_prediction(solution_str) if format_pass else ""
 
     if invalid_tool_request or not format_pass:
         penalty = 0.0 if is_validation else -format_penalty
@@ -461,7 +467,6 @@ def grepseek_reward(
     # Case 2: model never produced a plain-text final answer — it only made
     # tool calls and was then cut off (hit max context or max turns) without
     # outputting anything after the last </tool_call>.
-    prediction = _extract_prediction(solution_str)
     no_final_answer = (not is_empty_response) and prediction == ""
 
     is_failed = is_empty_response or no_final_answer

@@ -95,6 +95,16 @@ class FinalAnswerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["max_tokens"], 16)
         self.assertNotIn("max_new_tokens", params)
 
+    async def test_short_answer_limit_is_in_tokens_not_characters(self):
+        self.agent.short_final_answer = True
+        params = self.agent._prepare_final_answer_generation(self.data, {"temperature": 0})
+        pattern = params["structured_outputs"].regex
+        self.assertEqual(params["max_tokens"], 256)
+        self.assertIsNotNone(re.fullmatch(pattern, "a" * 300 + "</answer>"))
+        self.assertIsNotNone(re.fullmatch(pattern, "New York City\n</answer>"))
+        self.assertIsNone(re.fullmatch(pattern, "Paris\nExplanation</answer>"))
+        self.assertIsNone(re.fullmatch(pattern, " <tool_call>bad</tool_call></answer>"))
+
     async def test_non_final_turn_does_not_prefill(self):
         self.data.extra_fields["force_final_answer_next_turn"] = False
         original_prompt = list(self.data.prompt_ids)

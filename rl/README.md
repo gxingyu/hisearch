@@ -1,4 +1,4 @@
-# Hybrid GSPO training
+# Hybrid GRPO and GSPO training
 
 Run from the repository root after installing [the training stack](../TRAINING_ENV.md).
 The `grepseek` package name is retained from the upstream project.
@@ -50,6 +50,46 @@ Use the same policy checkpoint, prompt, datasets, budgets, seeds, hardware, and
 remaining settings for comparisons. Optional historical gates, route/length
 rewards, and prefix stop judges remain in the shared runtime but are disabled
 by the rubric recipe.
+
+## Native Qwen3.5-4B tools
+
+Use the [retrieval setup](../retrieval/README.md) and QA files above. These
+single-node launchers need eight visible GPUs and a fresh experiment name.
+They default to the original model in `models/Qwen3.5-4B`. Set the path
+explicitly if your shell still points to an SFT checkpoint.
+
+```bash
+export GREPSEEK_MODEL_PATH="$PWD/models/Qwen3.5-4B"
+export GREPSEEK_TRAIN_FILES="$PWD/data/rl/nq_hotpot/train.jsonl"
+export GREPSEEK_VAL_FILES="$PWD/data/rl/flashrag_7bench/val.jsonl"
+GREPSEEK_EXPERIMENT_NAME=native-eval bash run_gspo_hybrid_4b_native_optimized.sh
+```
+
+The command runs validation by default. The native profile selects the first
+valid XML call in a turn, batches full-corpus searches and caps ordinary turns
+at 512 generated tokens. After five calls it prompts for a short answer with
+up to 256 generated tokens. The scorer reads the final assistant answer.
+Passing `trainer.val_only=false` starts GSPO with this profile.
+
+For **120 steps of GRPO**, review the Linux supervisor in
+[`guard_training.py`](guard_training.py) first. Its limits target a large
+training host. For example, less than 192 GiB of available memory triggers
+a stop. It checks host memory and, when available, cgroup v1 headroom.
+It monitors the launched process tree and writes a shutdown report under
+`outputs/analysis/<experiment>/`. Create a file named `STOP` there to
+request a stop. See [search settings](../inference/README.md) for CPU affinity.
+
+```bash
+# Starts training immediately and disables resume.
+GREPSEEK_EXPERIMENT_NAME=native-grpo bash run_grpo_hybrid_4b_120.sh
+```
+
+Each step samples 128 questions with five trajectories each. The recipe
+uses normalized group advantages, token-level clipping, answer F1 and a
+format penalty. It disables dynamic group filtering, KL and process rewards.
+It skips initial validation and schedules validation and checkpoints at
+steps 40, 80 and 120. Training logs are under `checkpoints/rl/<experiment>/`
+unless `GREPSEEK_OUTPUT_DIR` overrides the directory.
 
 ## Rubric-based RL
 

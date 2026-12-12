@@ -125,6 +125,62 @@ class NativeHybridTests(unittest.IsolatedAsyncioTestCase):
             token_ids=ids, log_probs=[-.1] * len(ids), extra_fields={}, num_preempted=None, routed_experts=None)))
         return await agent._handle_generating_state(data, {'temperature': 0})
 
+    def optimized(self, calls=0):
+        from grepseek.trainer.verl_integration.hybrid_agent_loop import _CompleteXMLParser
+
+        agent, data = self.make_agent_and_data(calls)
+        agent.tool_parser = _CompleteXMLParser(self.tokenizer)
+        agent.tool_limit_behavior = 'force_answer'
+        agent.max_turn_tokens = 512
+        agent.first_valid_tool_call = agent.answer_only_reward = True
+        agent.force_final_answer_at_tool_limit = agent.prefill_final_answer_at_tool_limit = True
+        agent.final_answer_max_tokens = 256
+        agent.final_answer_prefix_ids = self.tokenizer.encode('</think>\n<answer>\n')
+        agent.rollout_config = SimpleNamespace(max_model_len=16384)
+        data.extra_fields.update(ignored_tool_calls=0, selected_call_indices=[])
+        return agent, data
+
+    async def test_optimized_first_valid_xml_and_command_only(self):
+        good = call_xml('dense_search', {'query': 'valid query'})
+        for rejected in (
+            call_xml('missing', {}),
+            call_xml('dense_search', {'query': ''}),
+            call_xml('shell', {'command': 'cat corpus.jsonl > file'}),
+            '<tool_call><function=bad</function></tool_call>',
+        ):
+            agent, data = self.optimized()
+            text = 'Search.</think>' + rejected + good + call_xml('shell', {'command': 'cat corpus.jsonl'})
+            self.assertEqual(await self.generate(agent, data, text), AgentState.PROCESSING_TOOLS)
+            self.assertEqual([c.name for c in data.tool_calls], ['dense_search'])
+            self.assertEqual(self.tokenizer.decode(data.response_ids), text)
+            self.assertEqual(agent.server_manager.generate.await_args.kwargs['sampling_params']['max_tokens'], 512)
+            self.assertGreaterEqual(data.extra_fields['ignored_tool_calls'], 1)
+
+    async def test_optimized_forced_answer_excludes_prefill_from_policy(self):
+        agent, data = self.optimized(5)
+        data.extra_fields['force_final_answer_next_turn'] = True
+        text = 'Paris</answer>'
+        self.assertEqual(await self.generate(agent, data, text), AgentState.TERMINATED)
+        params = agent.server_manager.generate.await_args.kwargs['sampling_params']
+        self.assertEqual(params['max_tokens'], 256)
+        self.assertIn('structured_outputs', params)
+        self.assertEqual(data.extra_fields['answer_only_prediction'], 'Paris')
+        self.assertEqual(sum(data.response_mask), len(text))
+        self.assertEqual(len(data.response_logprobs), len(data.response_mask))
+
+    async def test_optimized_reward_checks_last_assistant_only(self):
+        for text, expected in [('words <answer>Rome</answer><answer>Paris</answer>', 1),
+                               ('No answer', 0), ('<answer>Paris', 0), ('<answer>  </answer>', 0)]:
+            agent, data = self.optimized(2)
+            await self.generate(agent, data, text)
+            transcript = '<tool_response><answer>Paris</answer></tool_response>' + text
+            info = dict(data.extra_fields, is_validation=True)
+            def score():
+                return grepseek_reward('test', transcript, {'golden_answers': ['Paris']}, info)
+            self.assertEqual(score()['reward/em'], expected)
+            info['invalid_tool_request'] = True
+            self.assertEqual(score()['reward/em'], 0)
+
     async def test_fifth_native_request_remains_dispatchable(self):
         agent, data = self.make_agent_and_data(4)
         state = await self.generate(agent, data, 'Search.</think>' + call_xml('shell', {'command': 'cat corpus.jsonl'}))

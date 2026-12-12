@@ -77,11 +77,13 @@ GREPSEEK_SEARCH_SHARDS="${GREPSEEK_SEARCH_SHARDS:-32}"
 GREPSEEK_SEARCH_SHARD_DIR="${GREPSEEK_SEARCH_SHARD_DIR:-${GREPSEEK_CORPUS_ROOT}/.grepseek_shards_${GREPSEEK_SEARCH_SHARDS}}"
 GREPSEEK_SEARCH_SOCKET="${GREPSEEK_SEARCH_SOCKET:-${GREPSEEK_TMP_ROOT:-/tmp}/grepseek_search_${USER:-user}_$$.sock}"
 GREPSEEK_SEARCH_MAX_INFLIGHT="${GREPSEEK_SEARCH_MAX_INFLIGHT:-4}"
+GREPSEEK_SEARCH_SHARD_WORKERS="${GREPSEEK_SEARCH_SHARD_WORKERS:-4}"
+GREPSEEK_SEARCH_LITERAL_INDEX_MB="${GREPSEEK_SEARCH_LITERAL_INDEX_MB:-1024}"
 GREPSEEK_SEARCH_TIMEOUT="${GREPSEEK_SEARCH_TIMEOUT:-180}"
 GREPSEEK_SEARCH_WARMUP="${GREPSEEK_SEARCH_WARMUP:-1}"
 GREPSEEK_SEARCH_RESULT_CACHE_MB="${GREPSEEK_SEARCH_RESULT_CACHE_MB:-512}"
-GREPSEEK_SEARCH_FIRST_STAGE_CACHE_MB="${GREPSEEK_SEARCH_FIRST_STAGE_CACHE_MB:-2048}"
-GREPSEEK_SEARCH_FIRST_STAGE_MAX_ENTRY_MB="${GREPSEEK_SEARCH_FIRST_STAGE_MAX_ENTRY_MB:-64}"
+GREPSEEK_SEARCH_FIRST_STAGE_CACHE_MB="${GREPSEEK_SEARCH_FIRST_STAGE_CACHE_MB:-512}"
+GREPSEEK_SEARCH_FIRST_STAGE_MAX_ENTRY_MB="${GREPSEEK_SEARCH_FIRST_STAGE_MAX_ENTRY_MB:-16}"
 export GREPSEEK_TOOL_MAX_OUTPUT_BYTES="${GREPSEEK_TOOL_MAX_OUTPUT_BYTES:-65536}"
 GREPSEEK_TEST_FREQ="${GREPSEEK_TEST_FREQ:-500}"
 GREPSEEK_VAL_MAX_SAMPLES="${GREPSEEK_VAL_MAX_SAMPLES:--1}"
@@ -128,12 +130,18 @@ elif [[ "${GREPSEEK_SEARCH_ENGINE}" == "daemon" ]]; then
       --dst "${GREPSEEK_SEARCH_SHARD_DIR}" \
       --n "${GREPSEEK_SEARCH_SHARDS}"
   SEARCH_DAEMON_LOG="${GREPSEEK_SEARCH_DAEMON_LOG:-${GREPSEEK_OUTPUT_DIR}/search_daemon.log}"
-  python -m inference.parallel_search.daemon \
+  # Optional CPU affinity applies only to this daemon and the processes it launches.
+  SEARCH_AFFINITY=()
+  if [[ -n "${GREPSEEK_SEARCH_CPU_LIST:-}" ]]; then
+    SEARCH_AFFINITY=(taskset --cpu-list "${GREPSEEK_SEARCH_CPU_LIST}")
+  fi
+  "${SEARCH_AFFINITY[@]}" python -m inference.parallel_search.daemon \
       --socket "${GREPSEEK_SEARCH_SOCKET}" \
       --shard_dir "${GREPSEEK_SEARCH_SHARD_DIR}" \
       --corpus "${VERL_TOOL_CORPUS_ROOT}/wiki_corpus.jsonl" \
       --timeout "${GREPSEEK_SEARCH_TIMEOUT}" \
       --max-inflight-queries "${GREPSEEK_SEARCH_MAX_INFLIGHT}" \
+      --shard-workers "${GREPSEEK_SEARCH_SHARD_WORKERS}" --literal-index-mb "${GREPSEEK_SEARCH_LITERAL_INDEX_MB}" \
       --result-cache-mb "${GREPSEEK_SEARCH_RESULT_CACHE_MB}" \
       --first-stage-cache-mb "${GREPSEEK_SEARCH_FIRST_STAGE_CACHE_MB}" \
       --first-stage-max-entry-mb "${GREPSEEK_SEARCH_FIRST_STAGE_MAX_ENTRY_MB}" \
@@ -142,7 +150,8 @@ elif [[ "${GREPSEEK_SEARCH_ENGINE}" == "daemon" ]]; then
       --pid_file "${GREPSEEK_OUTPUT_DIR}/search_daemon.pid" \
       >"${SEARCH_DAEMON_LOG}" 2>&1 &
   SEARCH_DAEMON_PID=$!
-  for _ in $(seq 1 200); do
+  # Allow time for the cold page cache and optional literal index.
+  for _ in $(seq 1 1800); do
     [[ -S "${GREPSEEK_SEARCH_SOCKET}" ]] && break
     if ! kill -0 "${SEARCH_DAEMON_PID}" 2>/dev/null; then
       cat "${SEARCH_DAEMON_LOG}" >&2 || true
@@ -188,7 +197,7 @@ echo "model:       ${GREPSEEK_MODEL_PATH}"
 echo "train data:  ${GREPSEEK_TRAIN_FILES}"
 echo "val data:    ${GREPSEEK_VAL_FILES}"
 echo "corpus:      ${VERL_TOOL_CORPUS_ROOT}/wiki_corpus.jsonl"
-echo "search:      ${GREPSEEK_SEARCH_ENGINE} (${GREPSEEK_SEARCH_SHARDS} shards, max ${GREPSEEK_SEARCH_MAX_INFLIGHT} queries)"
+echo "search:      ${GREPSEEK_SEARCH_ENGINE} (${GREPSEEK_SEARCH_SHARDS} shards, max ${GREPSEEK_SEARCH_MAX_INFLIGHT} queries × ${GREPSEEK_SEARCH_SHARD_WORKERS} shard pipelines, index budget ${GREPSEEK_SEARCH_LITERAL_INDEX_MB}MiB)"
 echo "cache:       result=${GREPSEEK_SEARCH_RESULT_CACHE_MB}MiB first-stage=${GREPSEEK_SEARCH_FIRST_STAGE_CACHE_MB}MiB max-entry=${GREPSEEK_SEARCH_FIRST_STAGE_MAX_ENTRY_MB}MiB"
 [[ "${GREPSEEK_SEARCH_ENGINE}" == "daemon" ]] && echo "socket:      ${GREPSEEK_SEARCH_SOCKET}"
 echo "validation:  test_freq=${GREPSEEK_TEST_FREQ} val_max_samples=${GREPSEEK_VAL_MAX_SAMPLES}"

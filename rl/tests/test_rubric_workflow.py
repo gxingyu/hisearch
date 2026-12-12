@@ -113,6 +113,52 @@ class RubricTests(unittest.TestCase):
         self.environment.stop()
         self.temp.cleanup()
 
+    def test_maintenance_uses_served_token_limit_and_preserves_question_pairs(self):
+        records = [trajectory(qid, number=i) for qid in ("first", "second") for i in (0, 1)]
+        for record in records:
+            record["grades"] = validate_grades(response_grades(self.initial, record), self.initial, record)
+        tokenized = {}
+
+        def handle(request):
+            payload = json.loads(request.content)
+            content = payload["messages"][1]["content"]
+            examples = json.loads(content)["examples"]
+            if request.url.path == "/tokenize":
+                self.assertTrue(payload["add_generation_prompt"])
+                self.assertFalse(payload["add_special_tokens"])
+                tokenized[content] = payload
+                return httpx.Response(200, json={"count": 1000 + 2300 * len(examples), "max_model_len": 10500})
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            self.assertEqual(payload["messages"], tokenized[content]["messages"])
+            self.assertEqual(payload["chat_template_kwargs"], tokenized[content]["chat_template_kwargs"])
+            self.assertEqual(payload["max_tokens"], 3072)
+            self.assertEqual([ex["trajectory_id"] for ex in examples], ["first:0", "first:1"])
+            return self.server(request)
+
+        client = RubricClient({**self.client.config, "maintenance_token_budget": True},
+                              transport=httpx.MockTransport(handle))
+        result = asyncio.run(client.propose(self.initial, [{"rubric_id": self.initial["rubrics"][0]["id"]}], records))
+        self.assertEqual(result["action"], "REVISE")
+        self.assertEqual(len(tokenized), 2)
+        self.assertEqual(client.usage["requests"], 1)
+        budget, completion = [json.loads(line) for line in (self.root / "requests.jsonl").read_text().splitlines()]
+        self.assertEqual((budget["kind"], budget["prompt_tokens"], budget["cases"]), ("maintain_budget", 5600, 2))
+        self.assertEqual(completion["kind"], "maintain")
+
+    def test_maintenance_does_not_generate_when_a_complete_group_cannot_fit(self):
+        record = trajectory("long")
+        record["grades"] = validate_grades(response_grades(self.initial, record), self.initial, record)
+
+        def handle(request):
+            self.assertEqual(request.url.path, "/tokenize")
+            return httpx.Response(200, json={"count": 2000, "max_model_len": 4096})
+
+        client = RubricClient({**self.client.config, "maintenance_token_budget": True},
+                              transport=httpx.MockTransport(handle))
+        with self.assertRaisesRegex(RubricError, "No complete proposal question group fits"):
+            asyncio.run(client.propose(self.initial, [], [record]))
+        self.assertEqual(client.usage["requests"], 0)
+
     def workflow(self, **overrides):
         options = dict(min_clear=4, min_questions=2, consecutive_checks=3, min_calibration_questions=2,
                        max_calibration_examples=2, max_examples=8)

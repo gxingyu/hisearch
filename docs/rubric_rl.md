@@ -118,3 +118,34 @@ consecutive. Tests and replay validate plumbing; they do not establish judge
 semantic accuracy or RL gains. A 0.5 process bonus can reorder trajectories with
 different partial F1, and group normalization can amplify process-score noise;
 always evaluate raw EM/F1 independently of the evolving reward.
+
+## Dense-only GSPO
+
+[`run_gspo_dense_rubric.sh`](../run_gspo_dense_rubric.sh) registers only
+`dense_search` and uses four visible policy GPUs. Start the dense service
+separately. Set the model, training and validation files as described in
+[the README](../README.md#run-gspo). Use `initialize --retrieval-mode dense`
+to adapt the initial criteria to the available tool and inspect the result.
+
+For reference collection, point `GREPSEEK_VAL_FILES` at a separate subset of
+**training questions**. The launcher samples two responses per question and
+saves visible events and request IDs in the validation rollout directory.
+Keep this subset out of policy training and benchmark evaluation.
+
+```bash
+GREPSEEK_EXPERIMENT_NAME=dense-reference \
+  GREPSEEK_VAL_FILES="$PWD/data/rl/reference_questions.jsonl" \
+  bash run_gspo_dense_rubric.sh --reference-rollouts
+```
+
+Review the collected trajectories and prepare the training-only panel in the
+format above. Raw validation rollout files require conversion to reference
+records. The archival `export-inputs` command rejects validation paths.
+Set `GREPSEEK_RUBRIC_INITIAL_PATH`, `GREPSEEK_RUBRIC_CALIBRATION_PATH` and the
+judge environment variables. The judge must support structured JSON grades
+with evidence span IDs, a base URL ending in `/v1`, and a `/tokenize` endpoint
+for sizing maintenance requests. Use a fresh name for the training run.
+
+```bash
+GREPSEEK_EXPERIMENT_NAME=dense-training bash run_gspo_dense_rubric.sh --train
+```
