@@ -136,7 +136,3 @@ python -m hisearch.evaluation.data --score "$EVAL_DIR/val_rollouts/0.jsonl"
 ```
 
 See [additional reproduction commands](experiments/README.md) for retrieval baselines, ablations, routing rules, efficiency measurements and CPU tests.
-
-## License
-
-The code is distributed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE) for third-party attribution.

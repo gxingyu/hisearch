@@ -36,7 +36,21 @@ class JudgeServer:
         payload = json.loads(request.content)
         data = json.loads(payload["messages"][1]["content"])
         self.requests.append(data)
-        assert set(data["trajectory"]) == {"trajectory_id", "question", "events"}
+        assert set(data) == {"rubric_snapshot", "trajectory"}
+        assert set(data["trajectory"]) == {
+            "trajectory_id",
+            "question",
+            "events",
+            "forced_final_answer",
+        }
+        assert type(data["trajectory"]["forced_final_answer"]) is bool
+        assert payload["temperature"] == 0 and payload["max_tokens"] == 512
+        assert payload["messages"][0] == {
+            "role": "system",
+            "content": (INITIAL_PATH.parents[1] / "prompts/grader.txt")
+            .read_text()
+            .strip(),
+        }
         answer = data["trajectory"]["events"][-1]["spans"][0]
         grades = {
             item["id"]: dict(
@@ -155,6 +169,78 @@ class StreamingTests(unittest.TestCase):
                 },
             ),
         )
+
+    def test_retry_preserves_prompt_and_visible_spans(self):
+        record = trajectory("q")
+        record["forced_final_answer"] = True
+        record["events"][2].update(text="Visible text. " * 50, hidden="omitted")
+        snapshot = json.loads(INITIAL_PATH.read_text())
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            if len(requests) == 1:
+                return httpx.Response(
+                    200, json={"choices": [{"message": {"content": "{}"}}]}
+                )
+            return self.server(request)
+
+        client = RubricClient(
+            dict(base_url="http://mock.invalid/v1", model="local", retries=1),
+            transport=httpx.MockTransport(handler),
+        )
+        (grades,) = asyncio.run(client.grade_many(snapshot, [record]))
+        self.assertEqual(len(grades), 5)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(self.server.requests[0]["rubric_snapshot"], snapshot)
+        events = self.server.requests[0]["trajectory"]["events"]
+        index = 1
+        for event, original in zip(events, record["events"], strict=True):
+            self.assertEqual(set(event), {"id", "kind", "spans"})
+            self.assertEqual(event["kind"], original["kind"])
+            self.assertEqual(event["id"], original["id"])
+            self.assertEqual(
+                "".join(s["text"] for s in event["spans"]), original["text"]
+            )
+            for span in event["spans"]:
+                self.assertEqual(set(span), {"id", "text"})
+                self.assertEqual(span["id"], f"s{index}")
+                self.assertLessEqual(len(span["text"]), 240)
+                index += 1
+
+    def test_forced_answer_flag_reaches_grader_in_both_modes(self):
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                self.server.requests.clear()
+                batch = rubric_batch(["q"] * 5, [True, False, True, False, True])
+                batch.meta_info["global_steps"] = 1
+                forced = np.array([True, False, False, True, False])
+                batch.non_tensor_batch["metrics/forced_final_answer"] = forced
+                self.batch = batch
+                controller = self.controller(streaming=streaming)
+                with controller.rollout_stream(batch):
+                    if streaming:
+                        for i, flag in enumerate(forced):
+                            kwargs, fields = self.row(i)
+                            fields["reward_extra_info"][
+                                "metrics/forced_final_answer"
+                            ] = bool(flag)
+                            asyncio.run(
+                                send_trajectory(
+                                    batch.meta_info["rubric_stream"], kwargs, fields
+                                )
+                            )
+                    controller.start_scoring(batch)
+                    controller.score_batch(batch)
+                    if streaming:
+                        self.assertEqual(controller.stream.stats["early_submitted"], 5)
+                received = [request["trajectory"] for request in self.server.requests]
+                self.assertEqual(len(received), 5)
+                self.assertEqual(
+                    {t["trajectory_id"]: t["forced_final_answer"] for t in received},
+                    {f"q:{i}": bool(flag) for i, flag in enumerate(forced)},
+                )
 
     def test_real_worker_hook_before_gather_and_final_reorder(self):
         started = threading.Event()

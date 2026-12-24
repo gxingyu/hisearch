@@ -22,7 +22,6 @@ def _identity(record):
         **public_trajectory(record),
         "group_id": record["group_id"],
         "qid": record["qid"],
-        "forced_final_answer": record["forced_final_answer"],
     }
 
 

@@ -1,15 +1,16 @@
-HiSearch
-Training Adaptive Hybrid Search Agent via Rubric-Guided RL
-
-HiSearch incorporates code from GrepSeek (Apache License 2.0, revision 1f6ea58).
+GrepSeek (revision 1f6ea58)
+Copyright 2026 The GrepSeek Authors
 https://github.com/alirezasalemi7/grepseek
+See third_party/grepseek/LICENSE for the Apache License, Version 2.0.
 
-HiSearch modifications include the native hybrid search agent, shared Wiki18
-corpus and candidate scopes, restricted shell retrieval, rubric grading,
-GRPO training, data loading, scoring and the experiment configurations.
+Modifications include the native hybrid search agent, shared Wiki18 corpus
+and candidate scopes, restricted shell retrieval, rubric grading, GRPO
+training, data loading, scoring and configurations.
+
+verl
+Copyright 2023-2024 Bytedance Ltd. and/or its affiliates
+https://github.com/volcengine/verl
+See third_party/verl/LICENSE and third_party/verl/Notice.txt.
 
 The incorporated verl runtime has been modified for Qwen3.5 tool calls,
 streaming grading, masked GRPO updates and checkpoint evaluation.
-https://github.com/volcengine/verl
-See third_party/verl/LICENSE and third_party/verl/Notice.txt.
-Copyright 2023-2024 Bytedance Ltd. and/or its affiliates

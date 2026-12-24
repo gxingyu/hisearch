@@ -239,7 +239,6 @@ class RubricClient:
             except (OSError, ValueError, TypeError, KeyError):
                 pass
         last_error = "unknown_error"
-        request_payload = payload
         for attempt in range(self.retries + 1):
             started = time.monotonic()
             status_code = 0
@@ -247,7 +246,7 @@ class RubricClient:
             try:
                 self.usage["requests"] += 1
                 self.usage["retries"] += int(attempt > 0)
-                response = await client.post("chat/completions", json=request_payload)
+                response = await client.post("chat/completions", json=payload)
                 status_code = response.status_code
                 if status_code >= 400:
                     retryable = status_code in {408, 429} or status_code >= 500
@@ -301,23 +300,6 @@ class RubricClient:
                 )
                 if not retryable:
                     break
-                if (
-                    kind == "grade"
-                    and status_code == 200
-                    and response_schema is not None
-                ):
-                    correction = (
-                        "\nThe previous output failed validation. For a clear pass or fail, choose "
-                        "one or two span IDs that appear in the supplied events. If you cannot find "
-                        "support in the supplied text, return uncertain with an empty evidence list."
-                    )
-                    request_payload = {
-                        **payload,
-                        "messages": [
-                            {"role": "system", "content": system + correction},
-                            payload["messages"][1],
-                        ],
-                    }
             finally:
                 self.usage["latency_seconds"] += time.monotonic() - started
         raise RubricError("Rubric request failed: " + last_error)

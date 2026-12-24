@@ -111,6 +111,7 @@ def public_trajectory(record):
             {key: event[key] for key in ("id", "kind", "text")}
             for event in record["events"]
         ],
+        "forced_final_answer": record["forced_final_answer"],
     }
 
 
