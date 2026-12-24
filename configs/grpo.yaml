@@ -1,0 +1,295 @@
+defaults:
+- actor@actor_rollout_ref.actor: dp_actor
+- data@data: legacy_data
+- ref@actor_rollout_ref.ref: dp_ref
+- rollout@actor_rollout_ref.rollout: rollout
+- model@actor_rollout_ref.model: hf_model
+- reward@reward: reward
+- algorithm@algorithm.rollout_correction: rollout_correction
+- _self_
+trainer:
+  project_name: hisearch
+  timestamp: ''
+  decay_type: cosine
+  experiment_name: ${oc.env:HISEARCH_EXPERIMENT_NAME}
+  total_epochs: 1
+  total_training_steps: 120
+  stop_after_step: null
+  resume_mode: disable
+  resume_from_path: null
+  del_local_ckpt_after_load: false
+  val_before_train: false
+  val_only: false
+  test_freq: 40
+  save_freq: 40
+  best_checkpoint:
+    enable: true
+    metric: val/benchmarks/average_f1
+    mode: max
+    name: best_checkpoint
+  log_val_generations: 8
+  rollout_data_dir: ${trainer.default_local_dir}/train_rollouts
+  validation_data_dir: ${trainer.default_local_dir}/val_rollouts
+  balance_batch: true
+  default_local_dir: ${oc.env:HISEARCH_OUTPUT_DIR,${oc.env:HISEARCH_ROOT}/checkpoints/rl/${trainer.experiment_name}}
+  default_hdfs_dir: null
+  critic_warmup: 0
+  esi_redundant_time: 0
+  device: cuda
+  n_gpus_per_node: 8
+  nnodes: 1
+  seed: 42
+  logger:
+  - console
+  keep_latest_and_best_checkpoint: false
+wandb:
+  enable: false
+  project: ${trainer.project_name}
+  entity: ${oc.env:WANDB_ENTITY,null}
+  run_name: null
+  run_id: null
+  resume: null
+data:
+  custom_cls:
+    path: ${oc.env:HISEARCH_ROOT}/hisearch/agent/dataset.py
+    name: NativeHybridDataset
+  train_files: ${oc.env:HISEARCH_TRAIN_FILES}
+  val_files: ${oc.env:HISEARCH_VAL_FILES}
+  system_prompt_path: ${oc.env:HISEARCH_ROOT}/hisearch/prompts/policy.txt
+  answerable_only: true
+  debug_mode_train: false
+  debug_num_samples_train: 32
+  debug_mode_val: false
+  debug_num_samples_val: 32
+  train_batch_size: 128
+  max_prompt_length: 1024
+  max_response_length: 15360
+  return_raw_chat: true
+  prompt_key: prompt
+  return_raw_input_ids: false
+  return_full_prompt: false
+  dataloader_num_workers: 1
+  train_drop_last: true
+  val_batch_size: 256
+actor_rollout_ref:
+  hybrid_engine: true
+  model:
+    path: ${oc.env:HISEARCH_MODEL_PATH,${oc.env:HISEARCH_ROOT}/models/Qwen3.5-4B}
+    trust_remote_code: true
+    enable_gradient_checkpointing: true
+  rollout:
+    name: vllm
+    mode: async
+    load_format: safetensors
+    enforce_eager: true
+    gpu_memory_utilization: 0.6
+    engine_kwargs:
+      vllm:
+        language_model_only: true
+        disable_custom_all_reduce: true
+    n: 5
+    temperature: 1.0
+    top_p: 1.0
+    top_k: -1
+    max_model_len: 16384
+    prompt_length: 1024
+    response_length: 15360
+    max_num_seqs: 64
+    max_num_batched_tokens: 16384
+    log_prob_micro_batch_size_per_gpu: 1
+    log_prob_use_dynamic_bsz: true
+    log_prob_max_token_len_per_gpu: 16384
+    multi_turn:
+      enable: true
+      max_user_turns: 5
+      max_assistant_turns: 6
+      max_parallel_calls: 1
+      format: qwen3_coder
+      tool_config_path: ${oc.env:HISEARCH_ROOT}/configs/retrieval.yaml
+      interaction_config_path: null
+      max_tool_response_length: 1024
+      tool_response_truncate_side: right
+    agent:
+      agent_loop_manager_class: null
+      num_workers: 2
+      default_agent_loop: hisearch_hybrid_native_optimized_agent
+      agent_loop_config_path: ${oc.env:HISEARCH_ROOT}/configs/agent.yaml
+    tensor_model_parallel_size: 2
+    val_kwargs:
+      n: 1
+      do_sample: false
+  actor:
+    strategy: fsdp
+    freeze_vision_tower: true
+    checkpoint:
+      save_contents:
+      - model
+      - optimizer
+      - extra
+      load_contents:
+      - model
+      - optimizer
+      - extra
+      resume_lr: null
+      resume_lr_warmup_start_step: null
+      resume_lr_warmup_steps: 0
+      resume_lr_warmup_start_lr: null
+    ppo_mini_batch_size: 32
+    ppo_micro_batch_size_per_gpu: 1
+    ppo_max_token_len_per_gpu: 16384
+    use_dynamic_bsz: true
+    use_kl_loss: true
+    kl_loss_coef: 0.001
+    fsdp_config:
+      full_determinism: true
+      seed: 42
+      wrap_policy:
+        transformer_layer_cls_to_wrap:
+        - Qwen3_5DecoderLayer
+      param_offload: true
+      grad_offload: true
+      optimizer_offload: true
+      fsdp_size: 8
+      dtype: bfloat16
+      model_dtype: bfloat16
+      ulysses_sequence_parallel_size: 2
+    optim:
+      optimizer: AdamW
+      optimizer_impl: torch.optim
+      lr: 1.0e-06
+      weight_decay: 0.0
+      betas:
+      - 0.9
+      - 0.999
+      clip_grad: 1.0
+      lr_scheduler_type: constant
+      lr_warmup_steps_ratio: 0.05
+      lr_warmup_steps: 10
+    policy_loss:
+      loss_mode: vanilla
+    loss_agg_mode: seq-mean-token-mean
+    clip_ratio: 0.2
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.2
+    clip_ratio_c: 1000000000.0
+    entropy_coeff: 0.0
+    ppo_epochs: 1
+  ref:
+    strategy: fsdp
+    log_prob_micro_batch_size_per_gpu: 2
+    log_prob_max_token_len_per_gpu: 16384
+    fsdp_config:
+      full_determinism: true
+      seed: 42
+      wrap_policy:
+        min_num_params: 0
+      param_offload: true
+      grad_offload: false
+      optimizer_offload: false
+      dtype: bfloat16
+      model_dtype: bfloat16
+      ulysses_sequence_parallel_size: 2
+critic:
+  enable: false
+  model:
+    enable: false
+  strategy: fsdp
+reward_model:
+  num_workers: null
+  enable: false
+  enable_resource_pool: false
+  use_reward_loop: true
+  n_gpus_per_node: 0
+  nnodes: 0
+  strategy: none
+  reward_manager: naive
+  reward_loop_source: register
+  reward_loop_module_path: null
+  reward_loop_class_name: null
+  launch_reward_fn_async: false
+  model:
+    path: null
+    input_tokenizer: null
+    external_lib: null
+    trust_remote_code: false
+    override_config: {}
+  rollout:
+    name: null
+reward_manager:
+  _target_: verl.trainer.config.config.RewardManagerConfig
+  source: register
+  name: ${oc.select:reward_model.reward_manager,naive}
+  module:
+    _target_: verl.trainer.config.config.ModuleConfig
+    path: null
+    name: custom_reward_manager
+custom_reward_function:
+  path: ${oc.env:HISEARCH_ROOT}/hisearch/training/reward.py
+  name: hisearch_reward
+  reward_kwargs:
+    call_penalty: 0.0
+algorithm:
+  gamma: 1.0
+  lam: 1.0
+  adv_estimator: grpo
+  norm_adv_by_std_in_grpo: true
+  rubric:
+    enabled: true
+    fixed: true
+    per_item_reward: 0.1
+    initial_path: ${oc.env:HISEARCH_ROOT}/hisearch/rubric/criteria.json
+    output_dir: ${trainer.default_local_dir}/rubric
+    judge:
+      base_url: ${oc.env:HISEARCH_RUBRIC_URL,http://127.0.0.1:8100/v1}
+      model: ${oc.env:HISEARCH_RUBRIC_MODEL,deepseek-v4.1-flash}
+      api_key_env: HISEARCH_RUBRIC_API_KEY
+      concurrency: 16
+      timeout: 90
+      retries: 2
+      max_tokens: 512
+      max_input_chars: 250000
+      evidence_mode: spans
+      disable_thinking: true
+      cache_dir: ${algorithm.rubric.output_dir}/judge_cache
+      audit_path: ${algorithm.rubric.output_dir}/judge_requests.jsonl
+    streaming: true
+    omit: null
+  filter_groups:
+    enable: false
+    metric: seq_reward
+    max_num_gen_batches: 10
+  ppo_epochs: 1
+  clip_ratio: 0.2
+  value_clip: false
+  use_kl_in_reward: false
+  kl_penalty: kl
+  kl_ctrl:
+    type: fixed
+    kl_coef: 0.0
+sandbox_fusion:
+  url: null
+  max_concurrent: null
+  memory_limit_mb: null
+transfer_queue:
+  enable: false
+  backend:
+    storage_backend: SimpleStorage
+    SimpleStorage:
+      total_storage_size: 100000
+      num_data_storage_units: 8
+ray_kwargs:
+  ray_init:
+    ignore_reinit_error: true
+    num_cpus: 32
+    num_gpus: 8
+    include_dashboard: false
+  ray_remote:
+    num_cpus: 1
+  timeline_json_file: null
+global_profiler:
+  _target_: verl.utils.profiler.ProfilerConfig
+  tool: null
+  steps: null
+  profile_continuous_steps: false
+  save_path: null
+  global_tool_config: {}

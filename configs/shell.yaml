@@ -1,0 +1,10 @@
+tools:
+  - class_name: hisearch.agent.hybrid_shell_tool.HybridShellTool
+    config:
+      type: native
+      corpus_root: ${oc.env:VERL_TOOL_CORPUS_ROOT,/path/to/wiki_18_corpus}
+      timeout_seconds: 180.0
+      max_output_tokens: 1024
+      executor_workers: 16
+      corpus_only: true
+      data_root: ${oc.env:HISEARCH_DENSE_DATA_ROOT,${oc.env:HISEARCH_ROOT}/data/search_r1}

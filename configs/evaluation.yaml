@@ -1,0 +1,14 @@
+defaults:
+- grpo
+- _self_
+trainer:
+  val_only: true
+  val_before_train: true
+algorithm:
+  rubric:
+    enabled: false
+actor_rollout_ref:
+  actor:
+    use_kl_loss: false
+  model:
+    path: ${oc.env:HISEARCH_MODEL_PATH}
