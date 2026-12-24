@@ -1,0 +1,4 @@
+{"source":"triviaqa","id":"triviaqa:test_10115","question":"Who played Clayton Farlowe in Dallas?","reference":"Howard Keel","behavior":"Stop once a single passage supports the answer."}
+{"source":"nq","id":"nq:test_36","question":"Who sings the theme song for The Proud Family?","reference":"Solange Knowles","behavior":"Switch tools when the same passages recur."}
+{"source":"popqa","id":"popqa:test_12037","question":"Who is the author of Buried Thunder?","reference":"Tim Bowler","behavior":"Preserve a title across searches with different tools."}
+{"source":"musique","id":"musique:dev_811","question":"From where did the man who said Beyoncé is the heir-apparent diva of the United States graduate?","reference":"National Institute of Dramatic Art","behavior":"Revise a search after an empty result."}

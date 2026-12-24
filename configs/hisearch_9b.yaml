@@ -1,0 +1,6 @@
+defaults:
+- grpo
+- _self_
+actor_rollout_ref:
+  model:
+    path: ${oc.env:HISEARCH_MODEL_PATH,${oc.env:HISEARCH_ROOT}/models/Qwen3.5-9B}
